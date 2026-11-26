@@ -122,6 +122,20 @@ class RemoteError(Exception):
         self.traceback = traceback
 
 
+def _mib(v) -> int:
+    """Memory in MiB: a number of MiB, or a string such as "512Mi", "4Gi", "2G" or "1024"."""
+    if isinstance(v, (int, float)):
+        return int(v)
+    t = str(v).strip()
+    units = {"ki": 1 / 1024, "mi": 1, "gi": 1024, "ti": 1024 * 1024, "k": 1000 / 1024 / 1024, "m": 1000 * 1000 / 1024 / 1024,
+             "g": 1000 ** 3 / 1024 / 1024, "": 1}
+    num = t.rstrip("KkMmGgTtIi")
+    unit = t[len(num):].lower()
+    if unit not in units or not num:
+        raise ValueError(f"memory {v!r}: use MiB (512) or a size like '512Mi' or '4Gi'")
+    return int(float(num) * units[unit])
+
+
 class Function:
     """A decorated function. Call it to run locally; ``.remote()`` runs the deployed version."""
 
@@ -168,7 +182,7 @@ class Function:
     def manifest(self, module: str) -> dict:
         o = self.options
         image: Optional[Image] = o.get("image")
-        resources = {"cpu_millicores": int(float(o.get("cpu", 1)) * 1000), "memory_mib": int(o.get("memory", 1024))}
+        resources = {"cpu_millicores": int(float(o.get("cpu", 1)) * 1000), "memory_mib": _mib(o.get("memory", 1024))}
         if o.get("gpu"):
             resources["gpu"] = o["gpu"]
             resources["gpu_count"] = int(o.get("gpu_count", 1))
