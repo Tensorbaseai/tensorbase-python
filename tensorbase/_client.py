@@ -37,7 +37,7 @@ class Client:
     def __init__(self, api_url: Optional[str] = None, token: Optional[str] = None, workspace: Optional[str] = None,
                  timeout: float = 330):
         cfg = _file_config()
-        self.api_url = (api_url or os.environ.get("TB_API_URL") or cfg.get("api_url") or "http://localhost:8850").rstrip("/")
+        self.api_url = (api_url or os.environ.get("TB_API_URL") or cfg.get("api_url") or "https://gateway.tensorbase.ai").rstrip("/")
         self.token = token or os.environ.get("TB_TOKEN") or os.environ.get("TB_API_KEY") or cfg.get("token") or ""
         self.workspace = workspace or os.environ.get("TB_WORKSPACE") or cfg.get("workspace") or ""
         self.timeout = timeout
