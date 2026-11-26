@@ -43,21 +43,25 @@ class Client:
         self.timeout = timeout
 
     def request(self, method: str, path: str, body: Any = None, query: Optional[dict] = None, timeout: Optional[float] = None) -> Any:
+        data = None if body is None else json.dumps(body).encode()
+        raw = self.request_raw(method, path, data, query, timeout, "application/json" if body is not None else None)
+        return json.loads(raw) if raw else None
+
+    def request_raw(self, method: str, path: str, data: Optional[bytes] = None, query: Optional[dict] = None,
+                    timeout: Optional[float] = None, content_type: Optional[str] = None) -> bytes:
+        """Sends ``data`` as is and returns the response body as bytes (files, screenshots)."""
         url = self.api_url + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-        data = None
-        headers = {"Accept": "application/json", "User-Agent": "tensorbase-python"}
+        headers = {"Accept": "application/json, */*", "User-Agent": "tensorbase-python"}
         if self.token:
             headers["Authorization"] = "Bearer " + self.token
-        if body is not None:
-            data = json.dumps(body).encode()
-            headers["Content-Type"] = "application/json"
+        if content_type:
+            headers["Content-Type"] = content_type
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as res:
-                raw = res.read()
-                return json.loads(raw) if raw else None
+                return res.read()
         except urllib.error.HTTPError as e:
             raw = e.read()
             try:

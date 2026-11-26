@@ -30,6 +30,25 @@ task = square.spawn(7)      # runs in the background
 task.result()               # 49
 ```
 
+Run untrusted code in a sandbox (a Firecracker microVM with its own kernel):
+
+```python
+with tb.Sandbox.create(image="tensorbase/sandbox:python3.12", egress="none") as sbx:
+    sbx.files.write("/work/solution.py", generated_code)
+    result = sbx.exec("python /work/solution.py", timeout=30)
+    print(result.exit_code, result.stdout)
+```
+
+Give an agent a desktop and drive it with the computer-use API:
+
+```python
+desk = tb.Desktop.create(name="research", look={"display_name": "Research agent", "color": "#7c5cff"})
+desk.act([{"type": "browser_open", "url": "https://arxiv.org/list/cs.AI/recent"},
+          {"type": "click", "x": 412, "y": 338}])
+png = desk.screenshot()
+desk.sleep()               # memory snapshot; billing stops until the next call wakes it
+```
+
 Settings come from arguments, then the environment, then `tb login`:
 
 | Setting | Environment | Default |
