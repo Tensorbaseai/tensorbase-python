@@ -126,8 +126,8 @@ class Sandbox:
         body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk), "egress": _egress(egress, allow),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
                        "from_snapshot": from_snapshot, "labels": labels})
-        data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": wait},
-                         timeout=wait + 30)
+        data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
+                         timeout=min(wait, 60) + 30)
         return _wait_running(cls(data, c), wait)
 
     @classmethod
@@ -211,8 +211,8 @@ class Desktop:
         body = _clean({"name": name, "look": look, "resources": _resources(cpu, memory, disk), "screen": screen,
                        "egress": _egress(egress, allow), "env": env, "secrets": secrets,
                        "idle_timeout_seconds": idle_timeout, "labels": labels})
-        data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/desktops", body, {"wait_seconds": wait},
-                         timeout=wait + 30)
+        data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/desktops", body, {"wait_seconds": min(max(int(wait), 0), 60)},
+                         timeout=min(wait, 60) + 30)
         return _wait_running(cls(data, c), wait)
 
     @classmethod
