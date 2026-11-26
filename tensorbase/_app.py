@@ -136,6 +136,18 @@ class Function:
         self.name = options.get("name") or func.__name__.replace("_", "-").lower()
         self._deployment_id: Optional[str] = None
 
+    @classmethod
+    def lookup(cls, app: str, name: str, *, client: Optional[Client] = None) -> "Function":
+        """A handle to a deployed function without importing its code:
+        ``tb.Function.lookup("hello", "square").remote(7)``."""
+        def not_local(*_a, **_k):
+            raise TypeError(f"{app}/{name} was looked up; call .remote(), .map() or .spawn()")
+        not_local.__name__ = not_local.__qualname__ = name
+        fn = cls(not_local, "function", App(app, client=client), {"name": name})
+        dep = fn._client().request("GET", f"/v1/deployments/{fn.deployment_id()}")
+        fn.kind = fn.__tb_kind__ = dep.get("kind", "function")
+        return fn
+
     @property
     def app_name(self) -> str:
         if not self.app.implicit:
