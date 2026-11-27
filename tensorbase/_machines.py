@@ -8,6 +8,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Union
 
+from ._volumes import mounts as _mounts
 from ._client import Client, TensorbaseError, default_client
 
 Egress = Union[str, Dict[str, Any], None]
@@ -117,7 +118,7 @@ class Sandbox:
                memory: Optional[int] = None, disk: Optional[int] = None, egress: Egress = None,
                allow: Optional[Iterable[str]] = None, env: Optional[Dict[str, str]] = None,
                secrets: Optional[List[str]] = None, idle_timeout: Optional[int] = None, ttl: Optional[int] = None,
-               from_snapshot: Optional[str] = None, labels: Optional[Dict[str, str]] = None, wait: int = 60,
+               from_snapshot: Optional[str] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 60,
                client: Optional[Client] = None) -> "Sandbox":
         """Creates a sandbox and waits up to ``wait`` seconds for it to run. ``egress`` is
         "open", "allowlist" (with ``allow``) or "none". ``cpu`` is in vCPUs, ``memory`` and
@@ -125,7 +126,7 @@ class Sandbox:
         c = client or default_client()
         body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk), "egress": _egress(egress, allow),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
-                       "from_snapshot": from_snapshot, "labels": labels})
+                       "from_snapshot": from_snapshot, "labels": labels, "volumes": _mounts(volumes)})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
         return _wait_running(cls(data, c), wait)
@@ -204,13 +205,13 @@ class Desktop:
                memory: Optional[int] = None, disk: Optional[int] = None, width: Optional[int] = None,
                height: Optional[int] = None, egress: Egress = None, allow: Optional[Iterable[str]] = None,
                env: Optional[Dict[str, str]] = None, secrets: Optional[List[str]] = None,
-               idle_timeout: Optional[int] = None, labels: Optional[Dict[str, str]] = None, wait: int = 120,
+               idle_timeout: Optional[int] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 120,
                client: Optional[Client] = None) -> "Desktop":
         c = client or default_client()
         screen = _clean({"width": width, "height": height}) or None
         body = _clean({"name": name, "look": look, "resources": _resources(cpu, memory, disk), "screen": screen,
                        "egress": _egress(egress, allow), "env": env, "secrets": secrets,
-                       "idle_timeout_seconds": idle_timeout, "labels": labels})
+                       "idle_timeout_seconds": idle_timeout, "labels": labels, "volumes": _mounts(volumes)})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/desktops", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
         return _wait_running(cls(data, c), wait)

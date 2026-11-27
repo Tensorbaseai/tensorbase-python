@@ -49,6 +49,21 @@ png = desk.screenshot()
 desk.sleep()               # memory snapshot; billing stops until the next call wakes it
 ```
 
+## Volumes, sandboxes and desktops
+
+```python
+vol = tb.Volume.create("datasets")                    # durable files, shared by every workload
+vol.put_directory("./data", "raw")
+vol.listdir("raw")
+
+with tb.Sandbox.create(volumes=[tb.Volume("datasets", "/data", read_only=True)]) as sbx:
+    print(sbx.exec("ls /data/raw").stdout)
+
+desk = tb.Desktop.create(name="research")
+desk.act([{"type": "browser_open", "url": "https://example.com"}])
+png = desk.screenshot()
+```
+
 Settings come from arguments, then the environment, then `tb login`:
 
 | Setting | Environment | Default |

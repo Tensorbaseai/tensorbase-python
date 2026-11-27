@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 from ._client import Client, TensorbaseError, default_client
+from ._volumes import Volume, mounts as _mounts
 
 IN_CONTAINER = os.environ.get("TB_CONTAINER") == "1"
 
@@ -51,14 +52,6 @@ class Image:
         """A stock python image with nothing added: no build needed."""
         return (self.dockerfile is None and not self.python_packages and not self.apt_packages and not self.commands
                 and not self.env and self.base.startswith("python:3.") and self.base.endswith("-slim"))
-
-
-@dataclass
-class Volume:
-    """A persistent workspace volume mounted at ``mount_path``."""
-
-    name: str
-    mount_path: str
 
 
 @dataclass
@@ -193,7 +186,7 @@ class Function:
             "timeout_seconds": int(o.get("timeout", 300)), "retries": int(o.get("retries", 0)),
             "env": dict(o.get("env") or {}),
             "secrets": [s.name if isinstance(s, Secret) else str(s) for s in (o.get("secrets") or [])],
-            "volumes": [{"volume": v.name, "mount_path": v.mount_path} for v in (o.get("volumes") or [])],
+            "volumes": _mounts(o.get("volumes")) or [],
             "auth": "public" if o.get("public") else "api_key",
             "routes": list(o.get("routes") or []),
         }

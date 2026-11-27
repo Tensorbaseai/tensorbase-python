@@ -50,6 +50,13 @@ class Client:
     def request_raw(self, method: str, path: str, data: Optional[bytes] = None, query: Optional[dict] = None,
                     timeout: Optional[float] = None, content_type: Optional[str] = None) -> bytes:
         """Sends ``data`` as is and returns the response body as bytes (files, screenshots)."""
+        with self.open(method, path, data, query, timeout, content_type) as res:
+            return res.read()
+
+    def open(self, method: str, path: str, data: Any = None, query: Optional[dict] = None,
+             timeout: Optional[float] = None, content_type: Optional[str] = None, length: Optional[int] = None):
+        """Like request_raw, but returns the open response to stream from. ``data`` may be a file
+        object (pass ``length``)."""
         url = self.api_url + path
         if query:
             url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
@@ -58,10 +65,11 @@ class Client:
             headers["Authorization"] = "Bearer " + self.token
         if content_type:
             headers["Content-Type"] = content_type
+        if length is not None:
+            headers["Content-Length"] = str(length)
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as res:
-                return res.read()
+            return urllib.request.urlopen(req, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as e:
             raw = e.read()
             try:
