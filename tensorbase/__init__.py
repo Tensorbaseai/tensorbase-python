@@ -19,9 +19,10 @@ from ._app import (App, Function, Image, RemoteError, Secret, Task, Volume, asgi
                    functions_in, schedule, task_queue)
 from ._client import Client, TensorbaseError
 from ._machines import Desktop, ExecResult, Sandbox
+from . import webhooks
 
 __version__ = "0.1.0"
 
 __all__ = ["App", "Client", "Desktop", "ExecResult", "Function", "Image", "RemoteError", "Sandbox", "Secret", "Task",
            "TensorbaseError", "Volume",
-           "asgi", "endpoint", "function", "functions_in", "schedule", "task_queue"]
+           "asgi", "endpoint", "function", "functions_in", "schedule", "task_queue", "webhooks"]

@@ -75,6 +75,30 @@ Settings come from arguments, then the environment, then `tb login`:
 Create API keys in the [Tensorbase Console](https://console.tensorbase.ai). Documentation:
 https://docs.tensorbase.ai
 
+## Task callbacks and webhooks
+
+A task can POST its result to your server when it finishes, and a workspace webhook receives
+events (task, deployment, image, sandbox, desktop and billing). Both are signed with the
+[Standard Webhooks](https://www.standardwebhooks.com) scheme; check them with
+`tensorbase.webhooks.verify` before trusting the body:
+
+```python
+@app.task_queue(callback_url="https://example.com/tensorbase/done")
+def transcribe(url): ...
+
+task = transcribe.spawn_with_callback("https://example.com/other", "https://…/audio.mp3")
+
+# On your server, with the raw request body:
+from tensorbase import webhooks
+event = webhooks.verify(SECRET, request.headers, raw_body)   # raises WebhookVerificationError
+if event["type"] == "task.succeeded":
+    print(event["data"]["result"])
+```
+
+`SECRET` is the workspace callback secret (`tb webhook callback-secret`) for callbacks, or the
+secret shown by `tb webhook create URL` for a webhook. Deliveries are retried for about 28 hours
+and may arrive more than once: deduplicate on `event["id"]`.
+
 Requires Python 3.9+. No dependencies.
 
 > This repository is published from the Tensorbase backend, where the SDK lives next to the

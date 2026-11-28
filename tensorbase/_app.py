@@ -192,6 +192,8 @@ class Function:
         }
         if self.kind == "schedule":
             m["schedule"] = o["cron"]
+        if o.get("callback_url"):
+            m["callback_url"] = str(o["callback_url"])
         if image is not None and not image.is_plain():
             m["image"] = image.spec()
         return m
@@ -249,8 +251,23 @@ class Function:
             return list(pool.map(one, items))
 
     def spawn(self, *args, **kwargs) -> Task:
-        """Queue a call and return a Task (task queues, or any function asynchronously)."""
-        t = self._client().request("POST", f"/v1/deployments/{self.deployment_id()}/tasks", {"args": list(args), "kwargs": kwargs})
+        """Queue a call and return a Task (task queues, or any function asynchronously).
+
+        To get a signed POST when the task finishes, deploy with ``callback_url=...`` or use
+        :meth:`spawn_with_callback`; verify it with :func:`tensorbase.webhooks.verify`.
+        """
+        return self._spawn(None, args, kwargs)
+
+    def spawn_with_callback(self, callback_url: str, *args, **kwargs) -> Task:
+        """Like :meth:`spawn`, but POST the finished task to ``callback_url`` (instead of the
+        deployment's ``callback_url``)."""
+        return self._spawn(callback_url, args, kwargs)
+
+    def _spawn(self, callback_url: Optional[str], args, kwargs) -> Task:
+        body = {"args": list(args), "kwargs": kwargs}
+        if callback_url:
+            body["callback_url"] = callback_url
+        t = self._client().request("POST", f"/v1/deployments/{self.deployment_id()}/tasks", body)
         return Task(t, self._client())
 
     put = spawn
