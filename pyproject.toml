@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tensorbase-sdk"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Tensorbase SDK: serverless functions, endpoints, task queues and schedules"
 readme = "README.md"
 license = "Apache-2.0"
@@ -18,3 +18,6 @@ Source = "https://github.com/Tensorbaseai/tensorbase-python"
 
 [tool.setuptools]
 packages = ["tensorbase"]
+
+[tool.setuptools.dynamic]
+version = {attr = "tensorbase.__version__"}
