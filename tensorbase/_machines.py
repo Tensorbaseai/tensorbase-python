@@ -14,14 +14,21 @@ from ._client import Client, TensorbaseError, default_client
 Egress = Union[str, Dict[str, Any], None]
 
 
-def _egress(e: Egress, allow: Optional[Iterable[str]] = None) -> Optional[dict]:
-    if e is None and allow is None:
-        return None
+def _egress(e: Egress = None, allow: Optional[Iterable[str]] = None, block_network: bool = False) -> Optional[dict]:
+    """The EgressPolicy for ``egress`` ("open", "allowlist", "none" or a dict), ``allow`` (host
+    names, ``*.domain`` wildcards, IPv4 addresses and CIDRs) and ``block_network`` (block all
+    outbound traffic but DNS; it can be opened later)."""
     if isinstance(e, dict):
         return e
-    out: Dict[str, Any] = {"mode": e or ("allowlist" if allow else "open")}
-    if allow:
-        out["allow"] = list(allow)
+    if block_network and e not in (None, "allowlist"):
+        raise ValueError("block_network cannot be combined with egress=" + repr(e))
+    if e is None and allow is None and not block_network:
+        return None
+    if block_network and allow:
+        raise ValueError("block_network blocks everything; pass allow=[...] alone to allow some destinations")
+    out: Dict[str, Any] = {"mode": e or ("allowlist" if (allow is not None or block_network) else "open")}
+    if out["mode"] == "allowlist":
+        out["allow"] = list(allow or [])
     return out
 
 
@@ -116,15 +123,20 @@ class Sandbox:
     @classmethod
     def create(cls, image: Optional[str] = None, *, name: Optional[str] = None, cpu: Optional[float] = None,
                memory: Optional[int] = None, disk: Optional[int] = None, egress: Egress = None,
-               allow: Optional[Iterable[str]] = None, env: Optional[Dict[str, str]] = None,
+               allow: Optional[Iterable[str]] = None, block_network: bool = False, allow_list: Optional[Iterable[str]] = None,
+               env: Optional[Dict[str, str]] = None,
                secrets: Optional[List[str]] = None, idle_timeout: Optional[int] = None, ttl: Optional[int] = None,
                from_snapshot: Optional[str] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 60,
                client: Optional[Client] = None) -> "Sandbox":
         """Creates a sandbox and waits up to ``wait`` seconds for it to run. ``egress`` is
-        "open", "allowlist" (with ``allow``) or "none". ``cpu`` is in vCPUs, ``memory`` and
-        ``disk`` in MiB."""
+        "open", "allowlist" (with ``allow``) or "none". ``block_network=True`` blocks all
+        outbound traffic but DNS and can be opened later; ``allow`` (or ``allow_list``) lists host
+        names, ``*.domain`` wildcards, IPv4 addresses and CIDRs. ``cpu`` is in vCPUs, ``memory``
+        and ``disk`` in MiB. ``volumes`` takes Volume and CloudBucket mounts."""
         c = client or default_client()
-        body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk), "egress": _egress(egress, allow),
+        allow = allow if allow is not None else allow_list
+        body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk),
+                       "egress": _egress(egress, allow, block_network),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
                        "from_snapshot": from_snapshot, "labels": labels, "volumes": _mounts(volumes)})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
@@ -152,8 +164,30 @@ class Sandbox:
         return ExecResult._from(self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}:exec", body, timeout=timeout + 30))
 
     def expose(self, port: int, *, public: bool = False) -> str:
-        """Serves ``port`` at an HTTPS preview URL and returns the URL."""
+        """Serves ``port`` at an HTTPS preview URL and returns the URL. Without ``public`` the URL
+        needs ``Authorization: Bearer <API key>``."""
         return self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}/ports", {"port": port, "public": public})["url"]
+
+    expose_port = expose
+
+    def unexpose(self, port: int) -> None:
+        """Removes the preview URL of ``port`` (the app keeps running)."""
+        self._client.request("DELETE", f"/v1/sandboxes/{_q(self.id)}/ports/{int(port)}")
+        self.refresh()
+
+    def list_urls(self) -> Dict[int, str]:
+        """Exposed ports and their URLs."""
+        return {p["port"]: p["url"] for p in self.refresh().data.get("ports") or []}
+
+    def update_network_permissions(self, *, block_network: bool = False, allow_list: Optional[Iterable[str]] = None,
+                                   egress: Egress = None) -> dict:
+        """Changes the egress policy without a restart and returns it. ``block_network=True``
+        blocks everything but DNS, ``allow_list=[...]`` allows only those destinations, and with
+        neither the sandbox gets the open internet. Connections through the egress proxy are
+        closed, so a narrower policy applies at once."""
+        pol = _egress(egress, allow_list, block_network) or {"mode": "open"}
+        self.data = self._client.request("PATCH", f"/v1/sandboxes/{_q(self.id)}", {"egress": pol})
+        return self.data["egress"]
 
     def snapshot(self, name: Optional[str] = None) -> dict:
         """Saves memory and disk; start new sandboxes from it with ``from_snapshot``."""
@@ -204,13 +238,13 @@ class Desktop:
     def create(cls, name: Optional[str] = None, *, look: Optional[dict] = None, cpu: Optional[float] = None,
                memory: Optional[int] = None, disk: Optional[int] = None, width: Optional[int] = None,
                height: Optional[int] = None, egress: Egress = None, allow: Optional[Iterable[str]] = None,
-               env: Optional[Dict[str, str]] = None, secrets: Optional[List[str]] = None,
+               block_network: bool = False, env: Optional[Dict[str, str]] = None, secrets: Optional[List[str]] = None,
                idle_timeout: Optional[int] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 120,
                client: Optional[Client] = None) -> "Desktop":
         c = client or default_client()
         screen = _clean({"width": width, "height": height}) or None
         body = _clean({"name": name, "look": look, "resources": _resources(cpu, memory, disk), "screen": screen,
-                       "egress": _egress(egress, allow), "env": env, "secrets": secrets,
+                       "egress": _egress(egress, allow, block_network), "env": env, "secrets": secrets,
                        "idle_timeout_seconds": idle_timeout, "labels": labels, "volumes": _mounts(volumes)})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/desktops", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
@@ -253,6 +287,13 @@ class Desktop:
     def cdp_url(self) -> str:
         """A one-time Chrome DevTools Protocol URL (Puppeteer ``connect``, Playwright ``connect_over_cdp``)."""
         return self._client.request("POST", f"/v1/desktops/{_q(self.id)}/tickets", {"kind": "cdp"})["url"]
+
+    def update_network_permissions(self, *, block_network: bool = False, allow_list: Optional[Iterable[str]] = None,
+                                   egress: Egress = None) -> dict:
+        """Changes the egress policy at once (see Sandbox.update_network_permissions)."""
+        pol = _egress(egress, allow_list, block_network) or {"mode": "open"}
+        self.data = self._client.request("PATCH", f"/v1/desktops/{_q(self.id)}", {"egress": pol})
+        return self.data["egress"]
 
     def sleep(self) -> "Desktop":
         self.data = self._client.request("POST", f"/v1/desktops/{_q(self.id)}:sleep", {})

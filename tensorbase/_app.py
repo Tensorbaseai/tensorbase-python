@@ -194,6 +194,11 @@ class Function:
             m["schedule"] = o["cron"]
         if o.get("callback_url"):
             m["callback_url"] = str(o["callback_url"])
+        from ._machines import _egress
+        allow = o.get("allow") if o.get("allow") is not None else o.get("allow_list")
+        egress = _egress(o.get("egress"), allow, bool(o.get("block_network")))
+        if egress is not None:
+            m["egress"] = egress
         if image is not None and not image.is_plain():
             m["image"] = image.spec()
         return m
