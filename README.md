@@ -64,6 +64,20 @@ desk.act([{"type": "browser_open", "url": "https://example.com"}])
 png = desk.screenshot()
 ```
 
+## Networking, databases and S3 buckets
+
+```python
+sbx = tb.Sandbox.create(allow_list=["pypi.org", "*.pythonhosted.org"])   # only these hosts
+sbx.update_network_permissions(block_network=True)                        # change it live
+
+db = tb.Database.create("web", engine="postgres")                         # scales to zero
+weights = tb.CloudBucket("my-models", "/weights",
+                         config=tb.CloudBucketConfig(access_key="S3_ACCESS_KEY", secret_key="S3_SECRET_KEY", read_only=True))
+
+@app.function(env={"DATABASE_URL": db.env_ref}, volumes=[weights], allow=["api.openai.com"])
+def handler(): ...
+```
+
 Settings come from arguments, then the environment, then `tb login`:
 
 | Setting | Environment | Default |
