@@ -17,12 +17,13 @@ Inside a Tensorbase container the decorators only register functions; nothing ca
 
 from ._app import (App, Function, Image, RemoteError, Secret, Task, Volume, asgi, endpoint, function,
                    functions_in, schedule, task_queue)
+from ._buckets import CloudBucket, CloudBucketConfig
 from ._client import Client, TensorbaseError
 from ._machines import Desktop, ExecResult, Sandbox
 from . import webhooks
 
 __version__ = "0.1.0"
 
-__all__ = ["App", "Client", "Desktop", "ExecResult", "Function", "Image", "RemoteError", "Sandbox", "Secret", "Task",
+__all__ = ["App", "Client", "CloudBucket", "CloudBucketConfig", "Desktop", "ExecResult", "Function", "Image", "RemoteError", "Sandbox", "Secret", "Task",
            "TensorbaseError", "Volume",
            "asgi", "endpoint", "function", "functions_in", "schedule", "task_queue", "webhooks"]

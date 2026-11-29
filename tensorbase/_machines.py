@@ -8,6 +8,7 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, Iterable, List, Optional, Union
 
+from ._buckets import without_buckets as _without_buckets
 from ._volumes import mounts as _mounts
 from ._client import Client, TensorbaseError, default_client
 
@@ -138,7 +139,8 @@ class Sandbox:
         body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk),
                        "egress": _egress(egress, allow, block_network),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
-                       "from_snapshot": from_snapshot, "labels": labels, "volumes": _mounts(volumes)})
+                       "from_snapshot": from_snapshot, "labels": labels,
+                       "volumes": _mounts(_without_buckets(volumes, "sandboxes"))})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
         return _wait_running(cls(data, c), wait)
@@ -245,7 +247,8 @@ class Desktop:
         screen = _clean({"width": width, "height": height}) or None
         body = _clean({"name": name, "look": look, "resources": _resources(cpu, memory, disk), "screen": screen,
                        "egress": _egress(egress, allow, block_network), "env": env, "secrets": secrets,
-                       "idle_timeout_seconds": idle_timeout, "labels": labels, "volumes": _mounts(volumes)})
+                       "idle_timeout_seconds": idle_timeout, "labels": labels,
+                       "volumes": _mounts(_without_buckets(volumes, "desktops"))})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/desktops", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
         return _wait_running(cls(data, c), wait)

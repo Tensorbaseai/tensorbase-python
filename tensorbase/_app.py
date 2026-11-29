@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Union
 
 from ._client import Client, TensorbaseError, default_client
+from ._buckets import CloudBucket, CloudBucketConfig, bucket_mounts as _bucket_mounts, without_buckets as _without_buckets
 from ._volumes import Volume, mounts as _mounts
 
 IN_CONTAINER = os.environ.get("TB_CONTAINER") == "1"
@@ -186,7 +187,7 @@ class Function:
             "timeout_seconds": int(o.get("timeout", 300)), "retries": int(o.get("retries", 0)),
             "env": dict(o.get("env") or {}),
             "secrets": [s.name if isinstance(s, Secret) else str(s) for s in (o.get("secrets") or [])],
-            "volumes": _mounts(o.get("volumes")) or [],
+            "volumes": _mounts(_without_buckets(o.get("volumes"))) or [],
             "auth": "public" if o.get("public") else "api_key",
             "routes": list(o.get("routes") or []),
         }
@@ -194,6 +195,9 @@ class Function:
             m["schedule"] = o["cron"]
         if o.get("callback_url"):
             m["callback_url"] = str(o["callback_url"])
+        buckets = _bucket_mounts(o.get("volumes"))
+        if buckets:
+            m["buckets"] = buckets
         from ._machines import _egress
         allow = o.get("allow") if o.get("allow") is not None else o.get("allow_list")
         egress = _egress(o.get("egress"), allow, bool(o.get("block_network")))
