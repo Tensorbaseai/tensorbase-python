@@ -490,7 +490,8 @@ class Function:
         return self._client().request("GET", f"/v1/deployments/{self.deployment_id()}").get("url")
 
     def deploy(self, *, quiet: bool = False) -> dict:
-        """Deploys this function from Python (a script or a notebook cell), like ``tb deploy``."""
+        """Deploys this function from Python, like ``tb deploy`` (it must be in a .py file in the
+        current directory)."""
         from ._deploy import deploy
         return deploy([self], client=self.app.client, quiet=quiet)[0]
 
@@ -549,14 +550,20 @@ class App:
         """A task queue: ``.put()`` / ``.spawn()`` enqueue; containers scale with queue depth."""
         return self._decorator("task_queue", func, options)
 
-    def schedule(self, cron: str, **options):
-        """Run on a cron expression (UTC), e.g. ``@app.schedule("*/5 * * * *")``."""
-        return self._decorator("schedule", None, {**options, "cron": cron})
+    def schedule(self, cron: Optional[str] = None, *, when: Optional[str] = None, **options):
+        """Run on a schedule, in UTC: a cron expression (``"*/5 * * * *"``), a shorthand
+        (``"@weekly"``, ``"@daily"``, ``"@hourly"``…) or ``"@every 1h30m"``. ``when=`` is
+        the same as the first argument: ``@app.schedule(when="@weekly")``."""
+        if cron and when and cron != when:
+            raise TypeError("give the schedule once: as the first argument or as when=")
+        expr = cron or when
+        if not expr:
+            raise TypeError("schedule needs a cron expression, e.g. @app.schedule(\"@daily\")")
+        return self._decorator("schedule", None, {**options, "cron": expr})
 
     def deploy(self, *, quiet: bool = False) -> List[dict]:
-        """Deploys every function and class of the app from Python (a script or a notebook),
-        like ``tb deploy``. In a notebook the functions' source and what they use travel; see
-        the README for what can."""
+        """Deploys every function and class of the app from Python, like ``tb deploy`` (they
+        must be in .py files in the current directory)."""
         from ._deploy import deploy
         return deploy(list(self.functions.values()), client=self.client, quiet=quiet)
 
@@ -606,8 +613,8 @@ def realtime(func=None, **options):
     return _app().realtime(func, **options)
 
 
-def schedule(cron: str, **options):
-    return _app().schedule(cron, **options)
+def schedule(cron: Optional[str] = None, *, when: Optional[str] = None, **options):
+    return _app().schedule(cron, when=when, **options)
 
 
 def cls(user_cls=None, **options):

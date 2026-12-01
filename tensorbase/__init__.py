@@ -44,7 +44,7 @@ __version__ = "0.1.0"
 
 
 def deploy(*fns, quiet: bool = False):
-    """Deploys decorated functions and classes from Python (a script or a notebook)."""
+    """Deploys decorated functions and classes from Python, like ``tb deploy``."""
     return _deploy_fns(fns, quiet=quiet)
 
 

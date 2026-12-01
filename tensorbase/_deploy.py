@@ -1,8 +1,7 @@
 """Deploying from Python: ``app.deploy()``, ``fn.deploy()`` or ``tb.deploy(fn, …)``.
 
-What ``tb deploy`` does, without the CLI, so it works from scripts and notebooks. Functions from
-a .py file upload the current directory (as ``tb deploy`` does, honouring .tbignore); functions
-defined in a notebook upload a module written from their source (see _notebook.py).
+What ``tb deploy`` does, without the CLI: the current directory is uploaded (honouring
+.tbignore), so the functions must be defined in .py files inside it.
 """
 
 from __future__ import annotations
@@ -104,7 +103,6 @@ def module_name(path: str, root: str) -> Optional[str]:
 def deploy(fns: Iterable, *, client: Optional[Client] = None, quiet: bool = False) -> List[dict]:
     """Deploys decorated functions (and classes) and returns their deployments."""
     from ._app import Cls, Function
-    from . import _notebook
 
     fns = [f._fn if isinstance(f, Cls) else f for f in fns]
     for f in fns:
@@ -114,24 +112,19 @@ def deploy(fns: Iterable, *, client: Optional[Client] = None, quiet: bool = Fals
         raise ValueError("nothing to deploy")
     c = client or fns[0].app.client or default_client()
     root = os.getcwd()
-    notebook = [f for f in fns if _notebook.in_notebook(f.func)]
-    from_files = [f for f in fns if f not in notebook]
-
-    groups = []  # (bundle bytes, [(fn, module)])
-    if notebook:
-        src = _notebook.module_source(notebook)
-        groups.append((_tar_gz({_notebook.MODULE + ".py": src.encode()}), [(f, _notebook.MODULE) for f in notebook]))
-    if from_files:
-        pairs = []
-        for f in from_files:
-            mod = f.func.__module__
-            path = getattr(sys.modules.get(mod), "__file__", None)
-            name = module_name(path, root) if path else None
-            if name is None:
-                raise TensorbaseError(0, "FAILED_PRECONDITION",
-                                      f"{f.func.__name__} is defined in {path or mod}, outside the current directory ({root}), which is what gets uploaded")
-            pairs.append((f, name))
-        groups.append((_tar_gz(directory_files(root)), pairs))
+    pairs = []
+    for f in fns:
+        mod = f.func.__module__
+        path = getattr(sys.modules.get(mod), "__file__", None)
+        if not path or not os.path.isfile(path):
+            raise TensorbaseError(0, "FAILED_PRECONDITION",
+                                  f"{f.func.__name__} is not defined in a .py file (a notebook or the REPL): move it into a file and deploy that")
+        name = module_name(path, root)
+        if name is None:
+            raise TensorbaseError(0, "FAILED_PRECONDITION",
+                                  f"{f.func.__name__} is defined in {path}, outside the current directory ({root}), which is what gets uploaded")
+        pairs.append((f, name))
+    groups = [(_tar_gz(directory_files(root)), pairs)]  # (bundle bytes, [(fn, module)])
 
     images: Dict[str, str] = {}
     out = []

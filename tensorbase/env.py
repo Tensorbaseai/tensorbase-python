@@ -10,7 +10,6 @@ them inside the function, or guard the imports:
 from __future__ import annotations
 
 import os
-import sys
 
 
 def is_remote() -> bool:
@@ -22,7 +21,3 @@ def is_remote() -> bool:
 def is_local() -> bool:
     return not is_remote()
 
-
-def is_notebook() -> bool:
-    """True in a Jupyter or IPython session (functions defined there deploy with ``app.deploy()``)."""
-    return "ipykernel" in sys.modules or ("IPython" in sys.modules and not getattr(sys.modules.get("__main__"), "__file__", None))

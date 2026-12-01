@@ -150,35 +150,32 @@ Functions and task queues take the same options: `checkout.remote(Order(...))` (
 keywords) returns a `Receipt`, and a bad call raises `RemoteError` with `type == "ValidationError"`
 and the same `details`.
 
-## Notebooks
+## Local or remote
 
-Functions defined in a Jupyter or Colab notebook deploy from the notebook:
-
-```python
-app = tb.App("research")
-
-@app.function(cpu=4, memory="8Gi", image=tb.Image(python_packages=["torch"]))
-def embed(texts):
-    import torch                      # packages only the image has: import them inside
-    ...
-
-app.deploy()                          # or embed.deploy(); then:
-embed.remote(["hello"])
-```
-
-A notebook has no file to upload, so `deploy()` sends the function's source and what it uses:
-imports, other functions and classes from the notebook, and plain constants. Something that
-cannot travel (an open file, a loaded model) is named in the error; create it inside the
-function or in `on_start`. Code in `.py` files deploys the current directory, as `tb deploy`
-does.
-
-`tb.is_remote()` is true inside Tensorbase (containers and sandboxes), for imports that only
-work there:
+Packages an app needs often exist only in its image, not on the machine that deploys it. Import
+them inside the function, or guard the imports: `tb.is_remote()` is true inside Tensorbase
+(containers and sandboxes).
 
 ```python
 if tb.is_remote():
     import torch
 ```
+
+## Schedules
+
+```python
+@app.schedule("0 6 * * *")                       # every day at 06:00 UTC
+def nightly_report(): ...
+
+@app.schedule(when="@weekly", name="weekly-task")
+def weekly(): ...
+
+@app.schedule("@every 30m")
+def poll(): ...
+```
+
+Five-field cron expressions, the shorthands `@yearly`, `@monthly`, `@weekly`, `@daily`
+(`@midnight`) and `@hourly`, or `@every <duration>` (`90s`, `30m`, `1h30m`). All in UTC.
 
 ## Output files
 
