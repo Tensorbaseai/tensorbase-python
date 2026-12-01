@@ -142,7 +142,7 @@ def _plain(v, depth: int = 0) -> bool:
 
 
 def _gpu(gpu: Union[str, List[str], tuple]) -> dict:
-    """``gpu="L40S"`` (RTXA6000, RTX5090, L40, L40S, A100, H100; any case) or a priority list
+    """``gpu="L40"`` (RTXA6000, L40, A100, H100; any case) or a priority list
     ``gpu=["H100", "A100"]``: the first type with capacity is used (and billed). A100 is spot
     capacity and can be interrupted."""
     if isinstance(gpu, str):
