@@ -15,7 +15,9 @@ Routes:
   POST   /__tb/snapshot          prepare for a memory snapshot: stop listening until SIGUSR1
   GET    /__tb/shell             (TB_KIND=shell) a WebSocket attached to a shell in a PTY
   *      anything else           kind=endpoint: the function is called with the JSON body (or query)
-                                 as kwargs; kind=asgi: the ASGI application (HTTP and WebSocket)
+                                 as kwargs; kind=asgi: the ASGI application (HTTP and WebSocket),
+                                 or for @tb.realtime handlers a WebSocket where every message is
+                                 one call (POST: one message, one answer)
 
 Handlers are functions or classes. A class deployment is instantiated once per container; its
 @tb.enter methods run before the container takes calls (with a memory snapshot, enter(snap=True)
@@ -46,7 +48,7 @@ import traceback
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from . import _output
+from . import _output, _schema
 
 KIND = os.environ.get("TB_KIND", "function")
 HANDLER = os.environ.get("TB_HANDLER", "")
@@ -65,6 +67,9 @@ _methods: dict = {}  # class deployments: method name -> bound method
 _default_method = None
 _on_start_value = None
 _has_on_start = False
+_realtime = False  # @tb.realtime: _target is called once per WebSocket message
+_in_schema = None  # inputs=: the handler gets one validated instance
+_out_schema = None  # outputs=: results are validated and sent as JSON
 _late_hooks: list = []  # enter(snap=False) hooks, run before the first call after start or restore
 _late_done = True
 _late_lock = None
@@ -142,7 +147,8 @@ async def _run_hook(fn, *args):
 
 
 async def _load():
-    global _target, _methods, _default_method, _on_start_value, _has_on_start, _late_hooks, _late_done, _ready
+    global _target, _methods, _default_method, _on_start_value, _has_on_start, _late_hooks, _late_done, _ready, _realtime
+    global _in_schema, _out_schema
     if KIND == "shell":
         _ready = True
         return
@@ -169,11 +175,15 @@ async def _load():
             _target = _methods[_default_method or next(iter(_methods))]()
     else:
         func = getattr(obj, "__tb_func__", obj)
+        _in_schema = getattr(obj, "__tb_inputs__", None)
+        _out_schema = getattr(obj, "__tb_outputs__", None)
         on_start = getattr(obj, "__tb_on_start__", None)
         if on_start is not None:
             _has_on_start = True
             early.insert(0, ("on_start", on_start))
-        if KIND == "asgi":
+        if KIND == "asgi" and getattr(obj, "__tb_kind__", "") == "realtime":
+            _realtime = True
+        elif KIND == "asgi":
             # @asgi decorates a factory that returns the app; a bare ASGI app is accepted too.
             if getattr(obj, "__tb_kind__", "") == "asgi" or _is_factory(func):
                 func = func()
@@ -272,6 +282,9 @@ def _encode(v, accept_pickle: bool, key: str) -> dict:
 
 
 def _error(e: BaseException) -> dict:
+    if isinstance(e, _schema.ValidationError):
+        return {"type": "ValidationError" if e.what == "input" else "OutputValidationError", "message": str(e),
+                "traceback": "", "details": e.errors}
     return {"type": getattr(e, "type", None) or type(e).__name__, "message": str(e),
             "traceback": "" if isinstance(e, CallError) else "".join(traceback.format_exception(type(e), e, e.__traceback__))}
 
@@ -301,9 +314,25 @@ def _pick(method):
     return _target
 
 
+def _schema_inputs(args, kwargs):
+    """The call's arguments as one validated inputs instance (plus context, if given)."""
+    rest = {k: v for k, v in kwargs.items() if k != "context"}
+    if len(args) == 1 and not rest:
+        data = args[0]
+    elif not args:
+        data = rest
+    else:
+        raise _schema.ValidationError([{"loc": "", "msg": "pass the input fields as keyword arguments or one object"}])
+    extra = {"context": kwargs["context"]} if "context" in kwargs else {}
+    return [_schema.validate(_in_schema, data)], extra
+
+
 async def _call(fn, args, kwargs):
     """Calls fn (sync functions on the call pool) and returns (result, context)."""
     await _run_late_hooks()
+    schema_fn = fn is _target and not _methods
+    if schema_fn and _in_schema is not None:
+        args, kwargs = _schema_inputs(args, kwargs)
     if _has_on_start and not _methods and "context" not in kwargs and _wants_context(fn):
         kwargs = dict(kwargs, context=Context(_on_start_value))
     ctx = contextvars.copy_context()
@@ -314,6 +343,8 @@ async def _call(fn, args, kwargs):
         res = await loop.run_in_executor(_pool, functools.partial(ctx.run, fn, *args, **kwargs))
         if inspect.isawaitable(res):
             res = await res
+    if schema_fn and _out_schema is not None and not _is_gen(res):
+        res = _schema.dump(_out_schema, res)
     return res, ctx
 
 
@@ -555,6 +586,12 @@ async def _handle_endpoint(req, writer, keep_alive):
     sink = _output.begin(req.header("x-tb-output-base"))
     try:
         result, ctx = await _call(_pick(None), [], kwargs)
+    except _schema.ValidationError as e:
+        _output.end(sink)
+        if e.what == "output":
+            traceback.print_exc()
+            return await _respond(writer, 500, _json({"error": str(e), "details": e.errors}), keep_alive=keep_alive)
+        return await _respond(writer, 422, _json({"error": str(e), "details": e.errors}), keep_alive=keep_alive)
     except TypeError as e:
         traceback.print_exc()
         _output.end(sink)
@@ -863,6 +900,100 @@ async def _handle_asgi_websocket(req, reader, writer, client, server):
         await _respond(writer, 403, b"Forbidden", "text/plain", False)
 
 
+# ---------------------------------------------------------------- realtime (@tb.realtime)
+
+def _message_in(data):
+    """A WebSocket message or POST body as the handler sees it: JSON text decoded, other text
+    as str, binary as bytes."""
+    if isinstance(data, (bytes, bytearray)):
+        return bytes(data)
+    try:
+        return json.loads(data)
+    except ValueError:
+        return data
+
+
+def _message_out(v):
+    """A handler's answer as a message: str as text, bytes as binary, anything else as JSON."""
+    if isinstance(v, (bytes, bytearray, memoryview)):
+        return bytes(v)
+    if isinstance(v, str):
+        return v
+    return json.dumps(_jsonable(v))
+
+
+async def _realtime_call(msg, send):
+    """Calls the handler with one message and sends each answer (a generator answers several
+    times; None answers nothing)."""
+    result, ctx = await _call(_target, [msg], {})
+    if _is_gen(result):
+        async for x in _items(result, ctx):
+            if x is not None:
+                await send(_message_out(x))
+    elif result is not None:
+        await send(_message_out(result))
+
+
+async def _handle_realtime(req, reader, writer):
+    """One WebSocket: messages are handled one at a time, in order. A handler error is sent as
+    {"error": {"type", "message"}} and the connection stays open."""
+    await _run_late_hooks()
+    if not req.header("sec-websocket-key") or req.header("sec-websocket-version") != "13":
+        return await _respond(writer, 426, b"WebSocket version 13 required", "text/plain", False, [("Sec-WebSocket-Version", "13")])
+    protos = [p.strip() for p in req.header("sec-websocket-protocol").split(",") if p.strip()]
+    writer.write(_handshake(req, protos[0] if protos else None))
+    await writer.drain()
+    ws = WebSocket(reader, writer)
+    try:
+        while True:
+            try:
+                data = await ws.receive()
+            except WebSocketClosed:
+                return
+            try:
+                await _realtime_call(_message_in(data), ws.send)
+            except (ConnectionError, WebSocketClosed):
+                return
+            except Exception as e:  # noqa: BLE001 - report it and keep the connection
+                traceback.print_exc()
+                err = _error(e)
+                await ws.send(json.dumps({"error": {"type": err["type"], "message": err["message"]}}))
+    finally:
+        await ws.close(1000)
+
+
+async def _handle_realtime_http(req, writer, keep_alive):
+    """POST: the body is one message and the answers are the response (several are NDJSON lines)."""
+    if req.method != "POST":
+        return await _respond(writer, 426, _json({"error": "connect with a WebSocket, or POST one message"}), keep_alive=keep_alive,
+                              extra=[("Upgrade", "websocket")])
+    await _run_late_hooks()
+    out = []
+
+    async def collect(m):
+        out.append(m)
+    try:
+        await _realtime_call(_message_in(req.body if req.header("content-type").startswith("application/octet-stream")
+                                         else req.body.decode("utf-8", "replace")), collect)
+    except Exception as e:  # noqa: BLE001
+        traceback.print_exc()
+        return await _respond(writer, 500, _json({"error": _error(e)["message"]}), keep_alive=keep_alive)
+    if len(out) == 1 and isinstance(out[0], bytes):
+        return await _respond(writer, 200, out[0], "application/octet-stream", keep_alive)
+    if len(out) == 1:
+        return await _respond(writer, 200, out[0].encode(), "application/json" if _is_json(out[0]) else "text/plain; charset=utf-8", keep_alive)
+    body = b"".join((m if isinstance(m, bytes) else m.encode()) + b"\n" for m in out)
+    await _respond(writer, 200 if out else 204, body, "application/x-ndjson", keep_alive)
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+        return True
+    except ValueError:
+        return False
+
+
 # ---------------------------------------------------------------- shell
 
 async def _handle_shell(req, reader, writer):
@@ -1040,6 +1171,11 @@ async def _serve_conn(reader, writer):
                 elif KIND == "shell" and req.path == "/__tb/shell":
                     await _handle_shell(req, reader, writer)
                     break
+                elif _realtime and req.is_websocket():
+                    await _handle_realtime(req, reader, writer)
+                    break
+                elif _realtime:
+                    await _handle_realtime_http(req, writer, keep_alive)
                 elif KIND == "asgi" and req.is_websocket():
                     await _handle_asgi_websocket(req, reader, writer, client, server)
                     break
@@ -1118,7 +1254,7 @@ async def _listen():
 # ---------------------------------------------------------------- lifecycle
 
 async def _lifespan():
-    if KIND != "asgi":
+    if KIND != "asgi" or _realtime:
         return None
     queue: asyncio.Queue = asyncio.Queue()
     await queue.put({"type": "lifespan.startup"})

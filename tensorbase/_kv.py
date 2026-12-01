@@ -182,3 +182,117 @@ class Dict(_Named):
 
     def __repr__(self) -> str:
         return f"<tb.Dict {self.name}>"
+
+
+class Signal(_Named):
+    """An event one app sends to others: ``set()`` it (with an optional value and expiry), and
+    every watcher sees each set once. Watchers wait on the server (no polling).
+
+        tb.Signal("reload-model").set({"version": 7}, ttl=600)     # in the trainer
+
+        def reload(value):                                          # in the inference app
+            load_model(value["version"])
+        tb.Signal("reload-model", handler=reload)                  # a background watcher
+
+    ``handler`` runs in a daemon thread for every set after the watcher started (not for a
+    set that happened before), and when ``on_clear`` is given, ``on_clear()`` after a clear.
+    The handler of a deployment runs in each of its containers.
+    """
+
+    _kind = "signals"
+
+    def __init__(self, name: str, handler=None, *, on_clear=None, client: Optional[Client] = None):
+        super().__init__(name, client)
+        self._thread = None
+        self._stop = False
+        if handler is not None or on_clear is not None:
+            self.watch_in_background(handler, on_clear=on_clear)
+
+    @classmethod
+    def from_name(cls, name: str, *, client: Optional[Client] = None) -> "Signal":
+        return cls(name, client=client)
+
+    def set(self, value: Any = None, *, ttl: Optional[float] = None) -> int:
+        """Set the signal (again); ``ttl`` seconds clears it automatically. Returns its version."""
+        body = _item(value) if value is not None else {}
+        if ttl:
+            body["ttl_seconds"] = ttl
+        return int(self._client().request("POST", self._path(":set"), body)["version"])
+
+    def clear(self) -> None:
+        self._client().request("POST", self._path(":clear"), {})
+
+    def state(self) -> dict:
+        """``{"set", "version", "value"?, "set_at"?, "expires_at"?}``."""
+        return self._client().request("GET", self._path())
+
+    def is_set(self) -> bool:
+        return bool(self.state().get("set"))
+
+    def get(self, default: Any = None) -> Any:
+        """The value of a set signal, else default."""
+        s = self.state()
+        return _unitem(s) if s.get("set") else default
+
+    def _next(self, after: int, timeout: Optional[float]) -> Optional[dict]:
+        """The state once the version passes after (None when timeout passes first)."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self._stop:
+            wait = 55.0 if deadline is None else max(0.0, min(55.0, deadline - time.monotonic()))
+            s = self._client().request("GET", self._path(), query={"after_version": after, "wait_seconds": wait}, timeout=wait + 30)
+            if int(s.get("version", 0)) > after:
+                return s
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
+        return None
+
+    def wait(self, timeout: Optional[float] = None) -> Any:
+        """Block until the signal is set, then return its value (at once when it is set now).
+        Raises TimeoutError when timeout seconds pass first."""
+        s = self.state()
+        while not s.get("set"):
+            s = self._next(int(s.get("version", 0)), timeout)
+            if s is None:
+                raise TimeoutError(f"signal {self.name!r} was not set within {timeout} s")
+        return _unitem(s)
+
+    def watch(self) -> Iterator[dict]:
+        """Yields the signal's state after every set and clear from now on."""
+        after = int(self.state().get("version", 0))
+        while not self._stop:
+            s = self._next(after, None)
+            if s is None:
+                return
+            after = int(s["version"])
+            yield s
+
+    def watch_in_background(self, handler=None, *, on_clear=None) -> None:
+        import threading
+        import traceback
+
+        def run():
+            backoff = 1.0
+            while not self._stop:
+                try:
+                    for s in self.watch():
+                        backoff = 1.0
+                        try:
+                            if s.get("set") and handler is not None:
+                                handler(_unitem(s))
+                            elif not s.get("set") and on_clear is not None:
+                                on_clear()
+                        except Exception:  # noqa: BLE001 - a failing handler must not stop the watcher
+                            traceback.print_exc()
+                except Exception:  # noqa: BLE001 - network errors: try again
+                    time.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+
+        self._thread = threading.Thread(target=run, name=f"tb-signal-{self.name}", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the background watcher (after its current wait)."""
+        self._stop = True
+
+    def __repr__(self) -> str:
+        return f"<tb.Signal {self.name}>"

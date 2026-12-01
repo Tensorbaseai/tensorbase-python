@@ -102,6 +102,84 @@ for tok in tokens.remote_gen("Hello"):
 
 ASGI apps (`@app.asgi`) serve WebSockets as well as HTTP.
 
+## Realtime (WebSockets)
+
+`@app.realtime` handles a WebSocket one message at a time: the function gets each message (JSON
+text decoded, other text as `str`, binary as `bytes`) and what it returns goes back (a generator
+sends one message per item, `None` sends nothing). Models load once per container with
+`on_start`.
+
+```python
+def load():
+    return load_model()
+
+@app.realtime(on_start=load, concurrency=16)     # 16 open connections per container
+def transcribe(chunk: bytes, context):
+    for words in context.on_start_value.stream(chunk):
+        yield {"text": words}
+```
+
+Connect to `wss://<deployment url>/` with `Authorization: Bearer tbk_…` (or deploy it with
+`public=True`). A handler error is sent as `{"error": {"type", "message"}}` and the connection
+stays open. A `POST` with one message gets the answer over HTTP.
+
+## Input and output schemas
+
+`inputs=` and `outputs=` take a dataclass or a pydantic model. The handler gets one validated
+instance; what it returns is checked against `outputs` and sent as JSON.
+
+```python
+@dataclass
+class Order:
+    customer: str
+    items: list[str]
+    rush: bool = False
+
+@dataclass
+class Receipt:
+    customer: str
+    total: float
+
+@app.endpoint(inputs=Order, outputs=Receipt)
+def checkout(order: Order) -> Receipt:
+    return Receipt(order.customer, price(order.items, order.rush))
+```
+
+An invalid body gets `422` with `{"error", "details": [{"loc": "items.0", "msg": "expected a string"}]}`.
+Functions and task queues take the same options: `checkout.remote(Order(...))` (or the fields as
+keywords) returns a `Receipt`, and a bad call raises `RemoteError` with `type == "ValidationError"`
+and the same `details`.
+
+## Notebooks
+
+Functions defined in a Jupyter or Colab notebook deploy from the notebook:
+
+```python
+app = tb.App("research")
+
+@app.function(cpu=4, memory="8Gi", image=tb.Image(python_packages=["torch"]))
+def embed(texts):
+    import torch                      # packages only the image has: import them inside
+    ...
+
+app.deploy()                          # or embed.deploy(); then:
+embed.remote(["hello"])
+```
+
+A notebook has no file to upload, so `deploy()` sends the function's source and what it uses:
+imports, other functions and classes from the notebook, and plain constants. Something that
+cannot travel (an open file, a loaded model) is named in the error; create it inside the
+function or in `on_start`. Code in `.py` files deploys the current directory, as `tb deploy`
+does.
+
+`tb.is_remote()` is true inside Tensorbase (containers and sandboxes), for imports that only
+work there:
+
+```python
+if tb.is_remote():
+    import torch
+```
+
 ## Output files
 
 `tb.Output.save` stores a file a call made and returns a public URL (one day by default,
@@ -115,6 +193,26 @@ def render(prompt):
 ```
 
 Endpoints and ASGI apps must save outputs before their response starts.
+
+## Private base images
+
+Images can start from a private registry. The credentials name workspace secrets
+(`tb secret set GHCR_TOKEN …`) and are used only while the image builds:
+
+```python
+image = tb.Image(base="ghcr.io/acme/base:2024",
+                 registry_auth=tb.RegistryAuth(username="acme-bot", password_secret="GHCR_TOKEN"))
+ecr = tb.Image(base="123456789012.dkr.ecr.eu-west-1.amazonaws.com/app:1",
+               registry_auth=tb.RegistryAuth.aws("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"))
+
+@app.function(image=image.add_python_packages("torch"))
+def run(): ...
+
+sbx = tb.Sandbox.create(image=ecr)                  # built once, then used by its img_ id
+```
+
+Docker Hub, GHCR, GitLab, Quay and Azure take a username and token; NGC uses the username
+`$oauthtoken`, Google Artifact Registry `_json_key` with the key file as the secret.
 
 ## A shell in a deployment
 
@@ -133,6 +231,16 @@ for stream, text in box.exec_stream("pip install -r requirements.txt"):
 box.search("/root/app", name="*.py", content="TODO")
 copy = box.fork()           # a running copy, memory included, for something risky
 box.stop(); box.start()     # stopped: nothing billed but storage
+```
+
+With `docker=True` the sandbox runs Docker (default image `tensorbase/sandbox:docker`): `docker`,
+`docker build` and `docker compose` work as the sandbox user, and in a dev box images and volumes
+survive `stop()`. From the CLI: `tb sandbox create --docker --persistent`.
+
+```python
+box = tb.Sandbox.create(docker=True, persistent=True)
+box.exec("git clone https://github.com/acme/app && cd app && docker compose up -d")
+print(box.expose(8080))
 ```
 
 `tb ssh sbx_…` opens SSH into any VM sandbox (no `sshd` in the image needed; scp, SFTP and VS
@@ -162,11 +270,28 @@ d.incr("requests")
 
 Functions and task queues use them with their own token; programs elsewhere with an API key.
 
+Signals tell other apps that something happened, for example that a new model is ready:
+
+```python
+tb.Signal("reload-model").set({"version": 7}, ttl=600)          # in the trainer
+
+def reload(value):                                               # in the inference app
+    load_model(value["version"])
+
+@app.endpoint(on_start=lambda: tb.Signal("reload-model", handler=reload))
+def predict(x): ...
+```
+
+Every `set()` reaches each watcher once (they wait on the server; nothing polls). `wait()` blocks
+until a signal is set, `watch()` yields every set and clear, and `clear()` resets it.
+
 ## Cheaper capacity and your own servers
 
 ```python
 @app.task_queue(capacity="spot", retries=3)   # or "shared"; "performance" is the default
 def crawl(url): ...
+
+sbx = tb.Sandbox.create(capacity="spot")       # spot sandboxes too: 30 s notice before preemption
 
 @app.function(pool="my-gpus")                  # your own servers: tb pool create / tb pool join
 def train(): ...

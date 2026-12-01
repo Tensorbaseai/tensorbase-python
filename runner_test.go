@@ -118,6 +118,47 @@ async def ws_app(scope, receive, send):
             await send({"type": "websocket.close", "code": 4000})
             return
         await send({"type": "websocket.send", "text": "echo:" + data})
+
+
+from dataclasses import dataclass
+from typing import List
+
+
+@dataclass
+class Order:
+    customer: str
+    items: List[str]
+    rush: bool = False
+
+
+@dataclass
+class Receipt:
+    customer: str
+    count: int
+
+
+@app.endpoint(inputs=Order, outputs=Receipt)
+def order(o):
+    if o.customer == "broken":
+        return {"customer": o.customer}
+    return Receipt(customer=o.customer, count=len(o.items) * (2 if o.rush else 1))
+
+
+def load_greeting():
+    return "hello"
+
+
+@app.realtime(on_start=load_greeting)
+def chat(message, context):
+    if message == "boom":
+        raise ValueError("boom")
+    if message == "quiet":
+        return None
+    if isinstance(message, bytes):
+        return message[::-1]
+    if isinstance(message, dict) and "count" in message:
+        return ({"i": i} for i in range(message["count"]))
+    return context.on_start_value + " " + str(message)
 `
 
 type runner struct {
@@ -138,6 +179,11 @@ func freePort(t *testing.T) int {
 
 func startRunner(t *testing.T, kind, handler string, env ...string) *runner {
 	t.Helper()
+	return startRunnerWith(t, map[string]string{"app.py": testApp}, kind, handler, env...)
+}
+
+func startRunnerWith(t *testing.T, files map[string]string, kind, handler string, env ...string) *runner {
+	t.Helper()
 	py, err := exec.LookPath("python3")
 	if err != nil {
 		t.Skip("python3 not installed")
@@ -148,8 +194,10 @@ func startRunner(t *testing.T, kind, handler string, env ...string) *runner {
 	}
 	code := filepath.Join(base, "code")
 	_ = os.MkdirAll(code, 0o755)
-	if err := os.WriteFile(filepath.Join(code, "app.py"), []byte(testApp), 0o644); err != nil {
-		t.Fatal(err)
+	for name, src := range files {
+		if err := os.WriteFile(filepath.Join(code, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	port := freePort(t)
 	cmd := exec.Command(py, "-u", "-m", "tensorbase._runner")
@@ -404,6 +452,119 @@ func TestRunnerASGIWebSocket(t *testing.T) {
 	hres.Body.Close()
 	if string(hb) != "ok" {
 		t.Fatalf("http %q", hb)
+	}
+}
+
+func TestRunnerSchemas(t *testing.T) {
+	r := startRunner(t, "endpoint", "app:order")
+	post := func(body string) (int, map[string]any) {
+		t.Helper()
+		res, err := http.Post("http://"+r.addr+"/", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out
+	}
+	if st, out := post(`{"customer":"ann","items":["a","b"],"rush":true}`); st != 200 || out["count"] != float64(4) || out["customer"] != "ann" {
+		t.Fatalf("valid: %d %v", st, out)
+	}
+	st, out := post(`{"items":"x","extra":1}`)
+	details, _ := out["details"].([]any)
+	if st != 422 || len(details) != 3 {
+		t.Fatalf("invalid: %d %v", st, out)
+	}
+	if st, out := post(`{"customer":"broken","items":[]}`); st != 500 || !strings.Contains(fmt.Sprint(out["error"]), "invalid output") {
+		t.Fatalf("bad output: %d %v", st, out)
+	}
+	// Calls through /__tb/invoke get a ValidationError with details.
+	inv := r.invoke(`{"kwargs":{"customer":7,"items":[]}}`)
+	e, _ := inv["error"].(map[string]any)
+	if e["type"] != "ValidationError" || e["details"] == nil {
+		t.Fatalf("invoke: %v", inv)
+	}
+	inv = r.invoke(`{"args":[{"customer":"bo","items":["x"]}]}`)
+	if res, _ := inv["result"].(map[string]any); res["count"] != float64(1) {
+		t.Fatalf("invoke with one object: %v", inv)
+	}
+}
+
+func TestRunnerRealtime(t *testing.T) {
+	r := startRunner(t, "asgi", "app:chat")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, _, err := websocket.Dial(ctx, "ws://"+r.addr+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	send := func(typ websocket.MessageType, msg string) {
+		t.Helper()
+		if err := c.Write(ctx, typ, []byte(msg)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() (websocket.MessageType, string) {
+		t.Helper()
+		typ, data, err := c.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return typ, string(data)
+	}
+	// Text that is not JSON arrives as str; on_start ran once.
+	send(websocket.MessageText, "world")
+	if typ, m := read(); typ != websocket.MessageText || m != "hello world" {
+		t.Fatalf("text: %v %q", typ, m)
+	}
+	// None answers nothing, so the next answer is for the next message; errors keep the connection.
+	send(websocket.MessageText, "quiet")
+	send(websocket.MessageText, "boom")
+	if _, m := read(); m != `{"error": {"type": "ValueError", "message": "boom"}}` {
+		t.Fatalf("error: %q", m)
+	}
+	// JSON is decoded; a generator answers once per item.
+	send(websocket.MessageText, `{"count": 3}`)
+	for i := 0; i < 3; i++ {
+		if _, m := read(); m != fmt.Sprintf(`{"i": %d}`, i) {
+			t.Fatalf("item %d: %q", i, m)
+		}
+	}
+	// Binary in, binary out.
+	send(websocket.MessageBinary, "abc")
+	if typ, m := read(); typ != websocket.MessageBinary || m != "cba" {
+		t.Fatalf("binary: %v %q", typ, m)
+	}
+	_ = c.Close(websocket.StatusNormalClosure, "")
+
+	// A POST is one message.
+	res, err := http.Post("http://"+r.addr+"/", "text/plain", strings.NewReader("http"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != 200 || string(b) != "hello http" {
+		t.Fatalf("POST: %d %q", res.StatusCode, b)
+	}
+	res, err = http.Post("http://"+r.addr+"/", "application/json", strings.NewReader(`{"count": 2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.Header.Get("Content-Type") != "application/x-ndjson" || string(b) != "{\"i\": 0}\n{\"i\": 1}\n" {
+		t.Fatalf("POST stream: %q %q", res.Header.Get("Content-Type"), b)
+	}
+	res, err = http.Get("http://" + r.addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != 426 {
+		t.Fatalf("GET: %d", res.StatusCode)
 	}
 }
 

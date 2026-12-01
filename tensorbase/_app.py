@@ -12,9 +12,10 @@ import os
 import pickle
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Union
 
+from . import _schema
 from ._client import Client, TensorbaseError, default_client
 from ._buckets import CloudBucket, CloudBucketConfig, bucket_mounts as _bucket_mounts, without_buckets as _without_buckets
 from ._volumes import Volume, mounts as _mounts
@@ -23,11 +24,42 @@ IN_CONTAINER = os.environ.get("TB_CONTAINER") == "1"
 
 
 @dataclass
+class RegistryAuth:
+    """Credentials for pulling a base image from a private registry. They name workspace
+    secrets (``tb secret set``), never values, and are used only while the image builds.
+
+    ``RegistryAuth(username="bot", password_secret="GHCR_TOKEN")`` works for Docker Hub, GHCR,
+    GitLab, Quay, Azure, NGC (username ``$oauthtoken``) and Google Artifact Registry (username
+    ``_json_key``, the key file as the secret). ``RegistryAuth.aws("AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY")`` logs in to Amazon ECR. ``registry`` defaults to the base image's
+    registry; give it when a Dockerfile names the images.
+    """
+
+    username: Optional[str] = None
+    password_secret: Optional[str] = None
+    registry: Optional[str] = None
+    aws_access_key_id_secret: Optional[str] = None
+    aws_secret_access_key_secret: Optional[str] = None
+
+    @classmethod
+    def aws(cls, access_key_id_secret: str = "AWS_ACCESS_KEY_ID", secret_access_key_secret: str = "AWS_SECRET_ACCESS_KEY",
+            *, registry: Optional[str] = None) -> "RegistryAuth":
+        return cls(registry=registry, aws_access_key_id_secret=access_key_id_secret,
+                   aws_secret_access_key_secret=secret_access_key_secret)
+
+    def spec(self) -> dict:
+        return {k: v for k, v in (("registry", self.registry), ("username", self.username), ("password_secret", self.password_secret),
+                                  ("aws_access_key_id_secret", self.aws_access_key_id_secret),
+                                  ("aws_secret_access_key_secret", self.aws_secret_access_key_secret)) if v}
+
+
+@dataclass
 class Image:
     """A container image built once per spec (hash) by the platform.
 
     ``Image(python_packages=["numpy"])`` extends ``python:3.12-slim``; ``Image(dockerfile=...)``
-    builds a Dockerfile instead.
+    builds a Dockerfile instead. A private base image needs ``registry_auth``:
+    ``Image(base="ghcr.io/acme/base:1", registry_auth=RegistryAuth(username="bot", password_secret="GHCR_TOKEN"))``.
     """
 
     base: str = "python:3.12-slim"
@@ -36,27 +68,49 @@ class Image:
     commands: List[str] = field(default_factory=list)
     env: Dict[str, str] = field(default_factory=dict)
     dockerfile: Optional[str] = None
+    registry_auth: Optional[RegistryAuth] = None
 
     def add_python_packages(self, *pkgs: str) -> "Image":
-        return Image(self.base, self.python_packages + list(pkgs), self.apt_packages, self.commands, self.env, self.dockerfile)
+        return replace(self, python_packages=self.python_packages + list(pkgs))
 
     def add_apt_packages(self, *pkgs: str) -> "Image":
-        return Image(self.base, self.python_packages, self.apt_packages + list(pkgs), self.commands, self.env, self.dockerfile)
+        return replace(self, apt_packages=self.apt_packages + list(pkgs))
 
     def add_commands(self, *cmds: str) -> "Image":
-        return Image(self.base, self.python_packages, self.apt_packages, self.commands + list(cmds), self.env, self.dockerfile)
+        return replace(self, commands=self.commands + list(cmds))
 
     def with_env(self, **env: str) -> "Image":
-        return Image(self.base, self.python_packages, self.apt_packages, self.commands, {**self.env, **env}, self.dockerfile)
+        return replace(self, env={**self.env, **env})
+
+    def with_registry_auth(self, auth: RegistryAuth) -> "Image":
+        return replace(self, registry_auth=auth)
 
     def spec(self) -> dict:
-        return {"base": self.base, "python_packages": self.python_packages, "apt_packages": self.apt_packages,
-                "commands": self.commands, "env": self.env, "dockerfile": self.dockerfile}
+        s = {"base": self.base, "python_packages": self.python_packages, "apt_packages": self.apt_packages,
+             "commands": self.commands, "env": self.env, "dockerfile": self.dockerfile}
+        if self.registry_auth is not None:
+            s["registry_auth"] = self.registry_auth.spec()
+        return s
 
     def is_plain(self) -> bool:
         """A stock python image with nothing added: no build needed."""
         return (self.dockerfile is None and not self.python_packages and not self.apt_packages and not self.commands
-                and not self.env and self.base.startswith("python:3.") and self.base.endswith("-slim"))
+                and not self.env and self.registry_auth is None and self.base.startswith("python:3.") and self.base.endswith("-slim"))
+
+    def build(self, *, timeout: int = 1800, client: Optional[Client] = None) -> str:
+        """Builds the image (or finds the build of the same spec) and returns its ``img_`` id
+        once it is ready, e.g. for ``Sandbox.create(image=...)``."""
+        c = client or default_client()
+        im = c.request("POST", f"/v1/workspaces/{c.need_workspace()}/images", self.spec())
+        deadline = time.time() + timeout
+        while im.get("status") not in ("ready", "failed"):
+            if time.time() > deadline:
+                raise TensorbaseError(504, "DEADLINE_EXCEEDED", f"image {im['id']} is still {im.get('status')}")
+            time.sleep(2)
+            im = c.request("GET", f"/v1/images/{im['id']}")
+        if im["status"] == "failed":
+            raise TensorbaseError(409, "FAILED_PRECONDITION", f"image {im['id']} failed to build: {im.get('error') or ''}")
+        return im["id"]
 
 
 @dataclass
@@ -87,6 +141,20 @@ def _plain(v, depth: int = 0) -> bool:
     return False
 
 
+def _gpu(gpu: Union[str, List[str], tuple]) -> dict:
+    """``gpu="L4"`` or a priority list ``gpu=["H100", "A100"]``: the first type with capacity is
+    used (and billed)."""
+    if isinstance(gpu, str):
+        return {"gpu": gpu}
+    types = [str(g) for g in gpu]
+    if not types:
+        return {}
+    out: dict = {"gpu": types[0]}
+    if len(types) > 1:
+        out["gpu_fallbacks"] = types[1:]
+    return out
+
+
 def _call_body(args, kwargs, method: Optional[str] = None) -> dict:
     """An InvokeRequest: plain JSON arguments travel as JSON, anything else (numpy arrays,
     dataclasses, bytes, tuples…) pickled. Results come back pickled when they are not plain JSON."""
@@ -113,9 +181,10 @@ def _value(d: dict, key: str) -> Any:
 class Task:
     """A queued call. ``result()`` waits for it."""
 
-    def __init__(self, data: dict, client: Client):
+    def __init__(self, data: dict, client: Client, outputs=None):
         self._data = data
         self._client = client
+        self._outputs = outputs
 
     @property
     def id(self) -> str:
@@ -138,8 +207,9 @@ class Task:
             self.refresh(int(left) or 1)
         if self.status != "succeeded":
             err = self._data.get("error") or {}
-            raise RemoteError(err.get("type", self.status), err.get("message", self.status), err.get("traceback", ""))
-        return _value(self._data, "result")
+            raise RemoteError(err.get("type", self.status), err.get("message", self.status), err.get("traceback", ""), err.get("details"))
+        v = _value(self._data, "result")
+        return _schema.validate(self._outputs, v) if self._outputs is not None and isinstance(v, dict) else v
 
     def cancel(self) -> "Task":
         self._data = self._client.request("POST", f"/v1/tasks/{self.id}:cancel")
@@ -150,12 +220,14 @@ class Task:
 
 
 class RemoteError(Exception):
-    """The remote function raised. ``traceback`` is the remote traceback."""
+    """The remote function raised. ``traceback`` is the remote traceback; ``details`` lists the
+    problems by field for a ``ValidationError`` (inputs/outputs schemas)."""
 
-    def __init__(self, type_: str, message: str, traceback: str = ""):
+    def __init__(self, type_: str, message: str, traceback: str = "", details: Optional[list] = None):
         super().__init__(f"{type_}: {message}")
         self.type = type_
         self.traceback = traceback
+        self.details = details or []
 
 
 def _mib(v) -> int:
@@ -186,6 +258,36 @@ class Function:
         self.name = options.get("name") or func.__name__.replace("_", "-").lower()
         self._deployment_id: Optional[str] = None
         self._local_start: Any = _UNSET
+        _schema.check(options.get("inputs"))
+        _schema.check(options.get("outputs"))
+
+    @property
+    def __tb_inputs__(self):
+        """The inputs schema: the handler gets one validated instance."""
+        return self.options.get("inputs")
+
+    @property
+    def __tb_outputs__(self):
+        """The outputs schema: results are validated and sent as JSON."""
+        return self.options.get("outputs")
+
+    def _schema_args(self, args, kwargs):
+        """With an inputs schema, the arguments (one instance or dict, or the fields as keywords)
+        checked here and sent as JSON fields."""
+        inputs = self.options.get("inputs")
+        if inputs is None:
+            return args, kwargs
+        if len(args) == 1 and not kwargs:
+            data = args[0]
+        elif not args:
+            data = kwargs
+        else:
+            raise TypeError("pass the input fields as keyword arguments or one object")
+        return [], _schema._plainify(_schema.validate(inputs, _schema._plainify(data) if not isinstance(data, inputs) else data))
+
+    def _result(self, v):
+        outputs = self.options.get("outputs")
+        return _schema.validate(outputs, v) if outputs is not None and isinstance(v, dict) else v
 
     @property
     def __tb_on_start__(self) -> Optional[Callable]:
@@ -218,12 +320,16 @@ class Function:
         return self.local(*args, **kwargs)
 
     def local(self, *args, **kwargs):
+        inputs = self.options.get("inputs")
+        if inputs is not None:
+            ctx = {"context": kwargs.pop("context")} if "context" in kwargs else {}
+            args, kwargs = [_schema.validate(inputs, args[0] if len(args) == 1 and not kwargs else kwargs)], ctx
         on_start = self.options.get("on_start")
         if on_start is not None and "context" not in kwargs and "context" in _params(self.func):
             if self._local_start is _UNSET:
                 self._local_start = on_start()
             kwargs["context"] = _LocalContext(self._local_start)
-        return self.func(*args, **kwargs)
+        return self._result(self.func(*args, **kwargs))
 
     # ---- deployment manifest (read by `tb deploy`) ----
 
@@ -232,7 +338,7 @@ class Function:
         image: Optional[Image] = o.get("image")
         resources = {"cpu_millicores": int(float(o.get("cpu", 1)) * 1000), "memory_mib": _mib(o.get("memory", 1024))}
         if o.get("gpu"):
-            resources["gpu"] = o["gpu"]
+            resources.update(_gpu(o["gpu"]))
             resources["gpu_count"] = int(o.get("gpu_count", 1))
         m = {
             "app": self.app_name, "name": self.name, "kind": self.kind, "handler": f"{module}:{self.func.__name__}",
@@ -259,6 +365,8 @@ class Function:
             m["egress"] = egress
         if image is not None and not image.is_plain():
             m["image"] = image.spec()
+        if self.kind == "realtime":
+            m["kind"] = "asgi"  # served by the runner's realtime loop; see App.realtime
         if o.get("memory_snapshot"):
             m["memory_snapshot"] = True
         if o.get("capacity"):
@@ -303,15 +411,17 @@ class Function:
 
     def _invoke(self, args, kwargs, method: Optional[str]) -> Any:
         self._check_invokable()
+        args, kwargs = self._schema_args(args, kwargs)
         inv = self._client().request("POST", f"/v1/deployments/{self.deployment_id()}:invoke", _call_body(args, kwargs, method),
                                      timeout=int(self.options.get("timeout", 300)) + 60)
         if inv["status"] != "succeeded":
             err = inv.get("error") or {}
-            raise RemoteError(err.get("type", inv["status"]), err.get("message", ""), err.get("traceback", ""))
-        return _value(inv, "result")
+            raise RemoteError(err.get("type", inv["status"]), err.get("message", ""), err.get("traceback", ""), err.get("details"))
+        return self._result(_value(inv, "result"))
 
     def _stream(self, args, kwargs, method: Optional[str]) -> Iterator[Any]:
         self._check_invokable()
+        args, kwargs = self._schema_args(args, kwargs)
         body = dict(_call_body(args, kwargs, method), stream=True)
         res = self._client().open("POST", f"/v1/deployments/{self.deployment_id()}:invoke", json.dumps(body).encode(),
                                   timeout=int(self.options.get("timeout", 300)) + 60, content_type="application/json")
@@ -325,7 +435,7 @@ class Function:
                     yield _value(ev, "value")
                 elif t == "error":
                     err = ev.get("error") or {}
-                    raise RemoteError(err.get("type", "Error"), err.get("message", ""), err.get("traceback", ""))
+                    raise RemoteError(err.get("type", "Error"), err.get("message", ""), err.get("traceback", ""), err.get("details"))
                 elif t == "done":
                     return
 
@@ -366,17 +476,23 @@ class Function:
         return self._spawn(callback_url, args, kwargs)
 
     def _spawn(self, callback_url: Optional[str], args, kwargs, method: Optional[str] = None) -> Task:
+        args, kwargs = self._schema_args(args, kwargs)
         body = _call_body(args, kwargs, method)
         if callback_url:
             body["callback_url"] = callback_url
         t = self._client().request("POST", f"/v1/deployments/{self.deployment_id()}/tasks", body)
-        return Task(t, self._client())
+        return Task(t, self._client(), self.options.get("outputs"))
 
     put = spawn
 
     @property
     def url(self) -> Optional[str]:
         return self._client().request("GET", f"/v1/deployments/{self.deployment_id()}").get("url")
+
+    def deploy(self, *, quiet: bool = False) -> dict:
+        """Deploys this function from Python (a script or a notebook cell), like ``tb deploy``."""
+        from ._deploy import deploy
+        return deploy([self], client=self.app.client, quiet=quiet)[0]
 
 
 class App:
@@ -410,12 +526,24 @@ class App:
         return self._decorator("function", func, options)
 
     def endpoint(self, func=None, **options):
-        """An HTTP endpoint: the JSON body (or query) is passed as keyword arguments."""
+        """An HTTP endpoint: the JSON body (or query) is passed as keyword arguments. With
+        ``inputs=`` (a dataclass or pydantic model) the handler gets one validated instance and
+        invalid bodies get 422; ``outputs=`` validates what it returns. Functions and task
+        queues take the same options."""
         return self._decorator("endpoint", func, options)
 
     def asgi(self, func=None, **options):
         """An ASGI app (FastAPI, Starlette…): decorate a function that returns the app."""
         return self._decorator("asgi", func, options)
+
+    def realtime(self, func=None, **options):
+        """A WebSocket endpoint: each message the client sends calls the function with that
+        message (JSON text decoded, other text as str, binary as bytes) and what it returns is
+        sent back (str as text, bytes as binary, anything else as JSON; a generator sends one
+        message per item; None sends nothing). Messages of a connection are handled in order.
+        ``on_start`` loads models once per container; a POST with one message answers over HTTP.
+        Each open connection holds one of the container's ``concurrency`` slots."""
+        return self._decorator("realtime", func, options)
 
     def task_queue(self, func=None, **options):
         """A task queue: ``.put()`` / ``.spawn()`` enqueue; containers scale with queue depth."""
@@ -424,6 +552,13 @@ class App:
     def schedule(self, cron: str, **options):
         """Run on a cron expression (UTC), e.g. ``@app.schedule("*/5 * * * *")``."""
         return self._decorator("schedule", None, {**options, "cron": cron})
+
+    def deploy(self, *, quiet: bool = False) -> List[dict]:
+        """Deploys every function and class of the app from Python (a script or a notebook),
+        like ``tb deploy``. In a notebook the functions' source and what they use travel; see
+        the README for what can."""
+        from ._deploy import deploy
+        return deploy(list(self.functions.values()), client=self.client, quiet=quiet)
 
     def cls(self, user_cls=None, **options):
         """A class deployed as one function: one instance per container. ``@tb.enter`` methods
@@ -465,6 +600,10 @@ def asgi(func=None, **options):
 
 def task_queue(func=None, **options):
     return _app().task_queue(func, **options)
+
+
+def realtime(func=None, **options):
+    return _app().realtime(func, **options)
 
 
 def schedule(cron: str, **options):
@@ -565,6 +704,9 @@ class Cls:
 
     def manifest(self, module: str) -> dict:
         return self._fn.manifest(module)
+
+    def deploy(self, *, quiet: bool = False) -> dict:
+        return self._fn.deploy(quiet=quiet)
 
 
 class _Instance:

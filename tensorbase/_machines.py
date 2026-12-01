@@ -34,8 +34,13 @@ def _egress(e: Egress = None, allow: Optional[Iterable[str]] = None, block_netwo
     return out
 
 
-def _resources(cpu: Optional[float], memory: Optional[int], disk: Optional[int]) -> Optional[dict]:
+def _resources(cpu: Optional[float], memory: Optional[int], disk: Optional[int], gpu=None, gpu_count: Optional[int] = None) -> Optional[dict]:
     r: Dict[str, Any] = {}
+    if gpu:
+        from ._app import _gpu
+        r.update(_gpu(gpu))
+        if gpu_count is not None:
+            r["gpu_count"] = gpu_count
     if cpu is not None:
         r["cpu_millicores"] = int(cpu * 1000)
     if memory is not None:
@@ -123,14 +128,15 @@ class Sandbox:
         return self.data.get("status", "")
 
     @classmethod
-    def create(cls, image: Optional[str] = None, *, name: Optional[str] = None, cpu: Optional[float] = None,
+    def create(cls, image=None, *, name: Optional[str] = None, cpu: Optional[float] = None,
                memory: Optional[int] = None, disk: Optional[int] = None, egress: Egress = None,
                allow: Optional[Iterable[str]] = None, block_network: bool = False, allow_list: Optional[Iterable[str]] = None,
                env: Optional[Dict[str, str]] = None,
                secrets: Optional[List[str]] = None, idle_timeout: Optional[int] = None, ttl: Optional[int] = None,
                from_snapshot: Optional[str] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 60,
                persistent: bool = False, credentials: Optional[List[dict]] = None,
-               capacity: Optional[str] = None, pool: Optional[str] = None,
+               capacity: Optional[str] = None, pool: Optional[str] = None, docker: bool = False,
+               gpu=None, gpu_count: Optional[int] = None,
                client: Optional[Client] = None) -> "Sandbox":
         """Creates a sandbox and waits up to ``wait`` seconds for it to run. ``egress`` is
         "open", "allowlist" (with ``allow``) or "none". ``block_network=True`` blocks all
@@ -142,14 +148,23 @@ class Sandbox:
         ``credentials`` binds secrets to hosts without showing them to the sandbox, e.g.
         ``[{"secret": "OPENAI_KEY", "env": "OPENAI_API_KEY", "hosts": ["api.openai.com"]}]``: the
         environment variable holds a placeholder that the platform swaps for the value in HTTPS
-        requests to those hosts."""
+        requests to those hosts.
+
+        ``docker=True`` starts Docker in the VM (``docker`` and ``docker compose`` work as the
+        sandbox user); without ``image`` it uses ``tensorbase/sandbox:docker``. ``image`` is an
+        image reference, an ``img_`` id, or a ``tb.Image`` (built first, e.g. a private base
+        image with ``registry_auth``). ``gpu`` takes a type or a priority list
+        (``["H100", "A100"]``)."""
         c = client or default_client()
+        from ._app import Image
+        if isinstance(image, Image):
+            image = image.build(client=c)
         allow = allow if allow is not None else allow_list
-        body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk),
+        body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk, gpu, gpu_count),
                        "egress": _egress(egress, allow, block_network),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
                        "from_snapshot": from_snapshot, "labels": labels, "persistent": persistent or None,
-                       "credentials": credentials, "capacity": capacity, "pool": pool,
+                       "credentials": credentials, "capacity": capacity, "pool": pool, "docker": docker or None,
                        "volumes": _mounts(_without_buckets(volumes, "sandboxes"))})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
