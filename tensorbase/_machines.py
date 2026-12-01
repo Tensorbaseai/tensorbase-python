@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import base64
+import json
 import time
 import urllib.parse
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, List, Optional, Union
+from typing import Iterator, Tuple, Any, Dict, Iterable, List, Optional, Union
 
 from ._buckets import without_buckets as _without_buckets
 from ._volumes import mounts as _mounts
@@ -128,18 +129,27 @@ class Sandbox:
                env: Optional[Dict[str, str]] = None,
                secrets: Optional[List[str]] = None, idle_timeout: Optional[int] = None, ttl: Optional[int] = None,
                from_snapshot: Optional[str] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 60,
+               persistent: bool = False, credentials: Optional[List[dict]] = None,
+               capacity: Optional[str] = None, pool: Optional[str] = None,
                client: Optional[Client] = None) -> "Sandbox":
         """Creates a sandbox and waits up to ``wait`` seconds for it to run. ``egress`` is
         "open", "allowlist" (with ``allow``) or "none". ``block_network=True`` blocks all
         outbound traffic but DNS and can be opened later; ``allow`` (or ``allow_list``) lists host
         names, ``*.domain`` wildcards, IPv4 addresses and CIDRs. ``cpu`` is in vCPUs, ``memory``
-        and ``disk`` in MiB. ``volumes`` takes Volume and CloudBucket mounts."""
+        and ``disk`` in MiB. ``volumes`` takes Volume and CloudBucket mounts.
+
+        ``persistent=True`` makes a dev-box VM: its root disk survives ``stop()`` and ``start()``.
+        ``credentials`` binds secrets to hosts without showing them to the sandbox, e.g.
+        ``[{"secret": "OPENAI_KEY", "env": "OPENAI_API_KEY", "hosts": ["api.openai.com"]}]``: the
+        environment variable holds a placeholder that the platform swaps for the value in HTTPS
+        requests to those hosts."""
         c = client or default_client()
         allow = allow if allow is not None else allow_list
         body = _clean({"image": image, "name": name, "resources": _resources(cpu, memory, disk),
                        "egress": _egress(egress, allow, block_network),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
-                       "from_snapshot": from_snapshot, "labels": labels,
+                       "from_snapshot": from_snapshot, "labels": labels, "persistent": persistent or None,
+                       "credentials": credentials, "capacity": capacity, "pool": pool,
                        "volumes": _mounts(_without_buckets(volumes, "sandboxes"))})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)
@@ -164,6 +174,64 @@ class Sandbox:
         """Runs ``command`` with /bin/sh -lc and returns its exit code and output."""
         body = _clean({"command": command, "timeout_seconds": timeout, "cwd": cwd, "env": env, "stdin": stdin})
         return ExecResult._from(self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}:exec", body, timeout=timeout + 30))
+
+    def exec_stream(self, command: str, *, timeout: int = 60, cwd: Optional[str] = None,
+                    env: Optional[Dict[str, str]] = None) -> Iterator[Tuple[str, str]]:
+        """Runs ``command`` and yields ("stdout" | "stderr", text) as it prints; the last item is
+        ("exit", "<code>")."""
+        body = _clean({"command": command, "timeout_seconds": timeout, "cwd": cwd, "env": env, "stream": True})
+        res = self._client.open("POST", f"/v1/sandboxes/{_q(self.id)}:exec", json.dumps(body).encode(),
+                                timeout=timeout + 30, content_type="application/json")
+        with res:
+            for line in res:
+                ev = json.loads(line)
+                if ev.get("exit_code") is not None:
+                    yield "exit", str(ev["exit_code"])
+                    return
+                data = ev.get("data") or base64.b64decode(ev.get("data_b64") or "").decode(errors="replace")
+                if data:
+                    yield ev.get("stream", "stdout"), data
+
+    def spawn(self, command: str, *, name: Optional[str] = None, env: Optional[Dict[str, str]] = None,
+              cwd: Optional[str] = None, restart: Optional[str] = None, service: bool = False, stdin: bool = False,
+              timeout: Optional[int] = None) -> "Process":
+        """Starts ``command`` in the background. ``restart`` is never, on-failure or always;
+        ``service=True`` also starts it again on every boot (persistent sandboxes)."""
+        body = _clean({"command": command, "name": name, "env": env, "cwd": cwd, "restart": restart,
+                       "service": service or None, "stdin": stdin or None, "timeout_seconds": timeout})
+        return Process(self, self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}/processes", body))
+
+    def processes(self) -> List["Process"]:
+        return [Process(self, d) for d in self._client.request("GET", f"/v1/sandboxes/{_q(self.id)}/processes")]
+
+    def process(self, id_or_name: str) -> "Process":
+        return Process(self, self._client.request("GET", f"/v1/sandboxes/{_q(self.id)}/processes/{_q(id_or_name)}"))
+
+    def search(self, path: str = "/", *, name: Optional[str] = None, content: Optional[str] = None,
+               max: Optional[int] = None) -> List[dict]:
+        """Finds files by name (a glob such as "*.py") and/or lines containing ``content``."""
+        return self._client.request("GET", f"/v1/sandboxes/{_q(self.id)}/search",
+                                    query={"path": path, "name": name, "content": content, "max": max})
+
+    def stat(self, path: str) -> dict:
+        return self._client.request("GET", f"/v1/sandboxes/{_q(self.id)}/stat", query={"path": path})
+
+    def stop(self) -> "Sandbox":
+        """Powers off a persistent sandbox; its root disk stays (no CPU or memory is billed)."""
+        self.data = self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}:stop")
+        return self
+
+    def start(self, wait: int = 60) -> "Sandbox":
+        """Boots a stopped persistent sandbox from its root disk."""
+        self.data = self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}:start", query={"wait_seconds": min(wait, 60)},
+                                         timeout=min(wait, 60) + 30)
+        return _wait_running(self, wait)
+
+    def fork(self, name: Optional[str] = None, *, persistent: Optional[bool] = None, wait: int = 60) -> "Sandbox":
+        """A running copy of this sandbox (disk and memory) on the same server."""
+        data = self._client.request("POST", f"/v1/sandboxes/{_q(self.id)}:fork", _clean({"name": name, "persistent": persistent}),
+                                    {"wait_seconds": min(wait, 60)}, timeout=min(wait, 60) + 30)
+        return _wait_running(Sandbox(data, self._client), wait)
 
     def expose(self, port: int, *, public: bool = False) -> str:
         """Serves ``port`` at an HTTPS preview URL and returns the URL. Without ``public`` the URL
@@ -214,6 +282,59 @@ class Sandbox:
 
     def __repr__(self) -> str:
         return f"Sandbox({self.id!r}, status={self.status!r})"
+
+
+class Process:
+    """A background process in a sandbox."""
+
+    def __init__(self, sbx: Sandbox, data: dict):
+        self._s = sbx
+        self.data = data
+
+    @property
+    def id(self) -> str:
+        return self.data["id"]
+
+    @property
+    def status(self) -> str:
+        return self.data.get("status", "")
+
+    def _path(self, suffix: str = "") -> str:
+        return f"/v1/sandboxes/{_q(self._s.id)}/processes/{_q(self.id)}{suffix}"
+
+    def refresh(self) -> "Process":
+        self.data = self._s._client.request("GET", self._path())
+        return self
+
+    def logs(self, *, follow: bool = False, offset: int = 0) -> Iterator[Tuple[str, str]]:
+        """Yields (stream, text) from ``offset``; with ``follow``, until the process exits."""
+        q = {"offset": offset or None, "follow": "true" if follow else None}
+        res = self._s._client.open("GET", self._path("/logs"), query=q, timeout=None if follow else 60)
+        with res:
+            for line in res:
+                ev = json.loads(line)
+                if ev.get("exit_code") is not None:
+                    return
+                data = ev.get("data") or base64.b64decode(ev.get("data_b64") or "").decode(errors="replace")
+                if data:
+                    yield ev.get("stream", "stdout"), data
+
+    def write(self, data: Union[str, bytes], *, eof: bool = False) -> None:
+        """Writes to stdin (start it with ``stdin=True``); ``eof`` closes stdin afterwards."""
+        body = data.encode() if isinstance(data, str) else data
+        self._s._client.request_raw("POST", self._path("/stdin"), body, {"eof": "true" if eof else None},
+                                    content_type="application/octet-stream")
+
+    def signal(self, sig: str = "TERM") -> "Process":
+        self.data = self._s._client.request("POST", self._path(":signal"), {"signal": sig})
+        return self
+
+    def kill(self) -> None:
+        """Kills it and forgets it (a service is removed for good)."""
+        self._s._client.request("DELETE", self._path())
+
+    def __repr__(self) -> str:
+        return f"<Process {self.id} {self.data.get('name') or ''} {self.status}>"
 
 
 class Desktop:
