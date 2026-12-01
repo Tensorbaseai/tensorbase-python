@@ -135,7 +135,7 @@ class Sandbox:
                secrets: Optional[List[str]] = None, idle_timeout: Optional[int] = None, ttl: Optional[int] = None,
                from_snapshot: Optional[str] = None, labels: Optional[Dict[str, str]] = None, volumes=None, wait: int = 60,
                persistent: bool = False, credentials: Optional[List[dict]] = None,
-               capacity: Optional[str] = None, pool: Optional[str] = None, docker: bool = False,
+               capacity: Optional[str] = None, docker: bool = False,
                gpu=None, gpu_count: Optional[int] = None,
                client: Optional[Client] = None) -> "Sandbox":
         """Creates a sandbox and waits up to ``wait`` seconds for it to run. ``egress`` is
@@ -164,7 +164,7 @@ class Sandbox:
                        "egress": _egress(egress, allow, block_network),
                        "env": env, "secrets": secrets, "idle_timeout_seconds": idle_timeout, "ttl_seconds": ttl,
                        "from_snapshot": from_snapshot, "labels": labels, "persistent": persistent or None,
-                       "credentials": credentials, "capacity": capacity, "pool": pool, "docker": docker or None,
+                       "credentials": credentials, "capacity": capacity, "docker": docker or None,
                        "volumes": _mounts(_without_buckets(volumes, "sandboxes"))})
         data = c.request("POST", f"/v1/workspaces/{_q(c.need_workspace())}/sandboxes", body, {"wait_seconds": min(max(int(wait), 0), 60)},
                          timeout=min(wait, 60) + 30)

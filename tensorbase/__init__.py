@@ -12,7 +12,7 @@
     square.remote(4)          # 16
     square.map([1, 2, 3])     # [1, 4, 9]
 
-    @app.cls(gpu="L4", memory_snapshot=True)
+    @app.cls(gpu="L40S", memory_snapshot=True)
     class Model:
         @tb.enter(snap=True)
         def load(self):

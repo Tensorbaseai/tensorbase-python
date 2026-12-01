@@ -282,16 +282,13 @@ def predict(x): ...
 Every `set()` reaches each watcher once (they wait on the server; nothing polls). `wait()` blocks
 until a signal is set, `watch()` yields every set and clear, and `clear()` resets it.
 
-## Cheaper capacity and your own servers
+## Cheaper capacity
 
 ```python
 @app.task_queue(capacity="spot", retries=3)   # or "shared"; "performance" is the default
 def crawl(url): ...
 
 sbx = tb.Sandbox.create(capacity="spot")       # spot sandboxes too: 30 s notice before preemption
-
-@app.function(pool="my-gpus")                  # your own servers: tb pool create / tb pool join
-def train(): ...
 ```
 
 ## MCP for agents
