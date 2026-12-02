@@ -285,17 +285,18 @@ until a signal is set, `watch()` yields every set and clear, and `clear()` reset
 ## GPUs
 
 ```python
-@app.function(gpu="L40S")                  # RTXA6000, RTX5090, L40, L40S, A100, H100 (any case)
+@app.function(gpu="L40")                   # RTXA6000, RTXPRO5000, L40, RTX5090, A100, RTXPRO6000, H100
 def embed(texts): ...
 
-@app.function(gpu=["H100", "A100", "L40S"])  # fallbacks: the first type with a free GPU is used
+@app.function(gpu=["H100", "RTXPRO6000", "A100"])  # fallbacks: the first type with a free GPU is used
 def generate(prompt): ...
 ```
 
 GPUs scale to zero, so the first call after a quiet spell waits for a GPU to start (the console
 and `GET /v1/gpus` show the typical wait). A function called again soon after reuses its warm
 GPU. Give a priority list when any of several types will do: it starts sooner. `A100` is spot
-capacity and can be interrupted; tasks retry by their policy. GPU work that limits its network
+capacity and can be interrupted; tasks retry by their policy. `RTX5090`, `RTXPRO5000` and
+`RTXPRO6000` are Blackwell GPUs: use an image with CUDA 12.8 or newer (PyTorch 2.7+). GPU work that limits its network
 (egress `none` or an allow list), uses credential placeholders, bucket mounts or memory snapshots
 can run on fewer GPUs, and is refused at once with a clear message when none of its types can
 take it.
