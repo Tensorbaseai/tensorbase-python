@@ -39,6 +39,7 @@ from . import env, webhooks
 from .env import is_remote
 from ._deploy import deploy as _deploy_fns
 from ._schema import ValidationError
+from ._service import Service
 
 __version__ = "0.1.0"
 
@@ -49,5 +50,5 @@ def deploy(*fns, quiet: bool = False):
 
 
 __all__ = ["App", "Client", "Cls", "Dict", "Queue", "CloudBucket", "CloudBucketConfig", "Database", "Desktop", "ExecResult", "Function", "Image", "Output", "Process",
-           "RegistryAuth", "RemoteError", "Sandbox", "Secret", "Signal", "ValidationError", "Task", "TensorbaseError", "Volume",
+           "RegistryAuth", "RemoteError", "Sandbox", "Secret", "Service", "Signal", "ValidationError", "Task", "TensorbaseError", "Volume",
            "asgi", "cls", "deploy", "env", "is_remote", "endpoint", "enter", "exit", "function", "functions_in", "method", "realtime", "schedule", "task_queue", "webhooks"]
