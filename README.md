@@ -295,7 +295,19 @@ def generate(prompt): ...
 GPUs scale to zero, so the first call after a quiet spell waits for a GPU to start (the console
 and `GET /v1/gpus` show the typical wait). A function called again soon after reuses its warm
 GPU. Give a priority list when any of several types will do: it starts sooner. `A100` is spot
-capacity and can be interrupted; tasks retry by their policy. `RTX5090`, `RTXPRO5000` and
+capacity and can be interrupted; tasks retry by their policy.
+
+```python
+@app.function(gpu="RTX5090", cold_containers=1)   # keep one stopped container with its disk
+def generate(prompt): ...
+```
+
+`cold_containers` keeps that many stopped containers after a function goes idle, with everything
+on their disk (the image, installed packages, model weights it downloaded), so the next cold start
+resumes one instead of starting from nothing. You pay only for the disk while they are stopped
+(`storage.cold_container` per GB-hour). The GPU types that support it have `cold_containers: true`
+in `GET /v1/gpus`. If a stopped container's GPU is busy when it is needed, a fresh one starts
+instead. `RTX5090`, `RTXPRO5000` and
 `RTXPRO6000` are Blackwell GPUs: use an image with CUDA 12.8 or newer (PyTorch 2.7+). GPU work that limits its network
 (egress `none` or an allow list), uses credential placeholders, bucket mounts or memory snapshots
 can run on fewer GPUs, and is refused at once with a clear message when none of its types can

@@ -344,7 +344,7 @@ class Function:
         m = {
             "app": self.app_name, "name": self.name, "kind": self.kind, "handler": f"{module}:{self.func.__name__}",
             "runtime": _runtime_of(image), "resources": resources,
-            "autoscaling": {k: o[k] for k in ("min_containers", "max_containers", "concurrency", "keep_warm_seconds") if o.get(k) is not None},
+            "autoscaling": {k: o[k] for k in ("min_containers", "max_containers", "concurrency", "keep_warm_seconds", "cold_containers") if o.get(k) is not None},
             "timeout_seconds": int(o.get("timeout", 300)), "retries": int(o.get("retries", 0)),
             "env": dict(o.get("env") or {}),
             "secrets": [s.name if isinstance(s, Secret) else str(s) for s in (o.get("secrets") or [])],
