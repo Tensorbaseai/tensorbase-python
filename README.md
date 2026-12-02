@@ -306,8 +306,9 @@ def generate(prompt): ...
 on their disk (the image, installed packages, model weights it downloaded), so the next cold start
 resumes one instead of starting from nothing. You pay only for the disk while they are stopped
 (`storage.cold_container` per GB-hour). The GPU types that support it have `cold_containers: true`
-in `GET /v1/gpus`. If a stopped container's GPU is busy when it is needed, a fresh one starts
-instead. `RTX5090`, `RTXPRO5000` and
+in `GET /v1/gpus`. With `cold_containers=0` (the default) an idle container is deleted. A
+stopped container can lose its GPU to someone else while it is stopped: then a fresh one starts
+instead (no extra wait), and you are not billed for the stopped one while it cannot start. `RTX5090`, `RTXPRO5000` and
 `RTXPRO6000` are Blackwell GPUs: use an image with CUDA 12.8 or newer (PyTorch 2.7+). GPU work that limits its network
 (egress `none` or an allow list), uses credential placeholders, bucket mounts or memory snapshots
 can run on fewer GPUs, and is refused at once with a clear message when none of its types can
