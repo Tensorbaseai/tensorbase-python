@@ -40,11 +40,17 @@ def _tar_gz(files: Dict[str, bytes]) -> bytes:
     return out.getvalue()
 
 
+def _matches(rel: str, pattern: str) -> bool:
+    """One glob per path segment, like path.Match in the CLI: * does not cross /."""
+    parts, pats = rel.split("/"), pattern.split("/")
+    return len(parts) == len(pats) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts, pats))
+
+
 def directory_files(root: str) -> Dict[str, bytes]:
     ignores: List[str] = []
     try:
         with open(os.path.join(root, ".tbignore")) as f:
-            ignores = [l.strip() for l in f if l.strip() and not l.strip().startswith("#")]
+            ignores = [l.strip().rstrip("/") for l in f if l.strip() and not l.strip().startswith("#")]
     except OSError:
         pass
     files: Dict[str, bytes] = {}
@@ -54,13 +60,13 @@ def directory_files(root: str) -> Dict[str, bytes]:
         keep = []
         for d in sorted(dirnames):
             rel = d if rel_dir == "." else os.path.join(rel_dir, d)
-            if d not in IGNORE_DIRS and not any(fnmatch.fnmatch(rel, p) for p in ignores):
+            if d not in IGNORE_DIRS and not any(_matches(rel.replace(os.sep, "/"), p) for p in ignores):
                 keep.append(d)
         dirnames[:] = keep
         for fn in sorted(filenames):
             rel = fn if rel_dir == "." else os.path.join(rel_dir, fn)
             path = os.path.join(dirpath, fn)
-            if fn.endswith(".pyc") or any(fnmatch.fnmatch(rel, p) for p in ignores) or not os.path.isfile(path) or os.path.islink(path):
+            if fn.endswith(".pyc") or any(_matches(rel.replace(os.sep, "/"), p) for p in ignores) or not os.path.isfile(path) or os.path.islink(path):
                 continue
             with open(path, "rb") as f:
                 data = f.read()
